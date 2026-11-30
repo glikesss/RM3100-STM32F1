@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QPushButton, QComboBox,
     QGridLayout, QGroupBox, QSplitter, QSizePolicy,
     QTabWidget, QTableWidget, QTableWidgetItem,
-    QFileDialog, QMessageBox, QHeaderView, QCheckBox
+    QFileDialog, QMessageBox, QHeaderView, QCheckBox, QSpinBox
 )
 
 from openpyxl import Workbook
@@ -44,6 +44,10 @@ class MagnetometerApp(QMainWindow):
         self.requested_rate = 20
         self.applied_rate = None
         self.rate_request_time = None
+        self.last_visual_update = 0.0
+        self.last_plot_update = 0.0
+        self.pending_table_records = []
+        self.max_table_rows = 2000
 
         self.times = deque(maxlen=self.history_size)
         self.values = [
@@ -60,6 +64,10 @@ class MagnetometerApp(QMainWindow):
 
         self.record_timer = QTimer(self)
         self.record_timer.timeout.connect(self.update_record_status)
+
+        self.table_refresh_timer = QTimer(self)
+        self.table_refresh_timer.setInterval(250)
+        self.table_refresh_timer.timeout.connect(self.flush_record_table)
 
         self.init_ui()
         self.refresh_ports()
@@ -97,13 +105,14 @@ class MagnetometerApp(QMainWindow):
 
         header.addSpacing(12)
         header.addWidget(QLabel("Частота:"))
-        self.rate_box = QComboBox()
-        self.rate_box.setMinimumWidth(85)
-        for rate in (1, 2, 5, 10, 20, 25, 50, 100):
-            self.rate_box.addItem(f"{rate} Гц", rate)
-        self.rate_box.setCurrentIndex(self.rate_box.findData(20))
+        self.rate_box = QSpinBox()
+        self.rate_box.setRange(1, 100)
+        self.rate_box.setValue(20)
+        self.rate_box.setSuffix(" Гц")
+        self.rate_box.setMinimumWidth(105)
+        self.rate_box.setKeyboardTracking(False)
         self.rate_box.setEnabled(False)
-        self.rate_box.currentIndexChanged.connect(
+        self.rate_box.valueChanged.connect(
             self.apply_measurement_rate
         )
         header.addWidget(self.rate_box)
@@ -439,9 +448,7 @@ class MagnetometerApp(QMainWindow):
         if self.serial is None:
             return
 
-        rate = self.rate_box.currentData()
-        if rate is None:
-            return
+        rate = self.rate_box.value()
 
         try:
             self.serial.write(f"RATE={int(rate)}\n".encode("ascii"))
@@ -484,6 +491,7 @@ class MagnetometerApp(QMainWindow):
         self.last_statistics_update = 0
 
         self.records.clear()
+        self.pending_table_records.clear()
         self.table.setRowCount(0)
         self.statistics_table.clearContents()
 
@@ -497,6 +505,7 @@ class MagnetometerApp(QMainWindow):
         self.record_time_label.setText("Время записи: 00:00:00")
 
         self.record_timer.start(500)
+        self.table_refresh_timer.start()
         self.status.setText("Идёт запись измерений")
 
     def stop_recording(self, auto_save=True):
@@ -505,6 +514,8 @@ class MagnetometerApp(QMainWindow):
 
         self.recording = False
         self.record_timer.stop()
+        self.table_refresh_timer.stop()
+        self.flush_record_table()
 
         self.record_button.setEnabled(self.serial is not None)
         self.stop_button.setEnabled(False)
@@ -582,36 +593,43 @@ class MagnetometerApp(QMainWindow):
         )
 
         self.records.append(record)
-
-        row = self.table.rowCount()
-        self.table.insertRow(row)
-
-        display_values = [
-            timestamp,
-            f"{elapsed:.3f}",
-            *(f"{value:.3f}" for value in measurements)
-        ]
-
-        for column, value in enumerate(display_values):
-            item = QTableWidgetItem(value)
-
-            if column > 0:
-                item.setTextAlignment(
-                    Qt.AlignmentFlag.AlignRight |
-                    Qt.AlignmentFlag.AlignVCenter
-                )
-
-            self.table.setItem(row, column, item)
-
-        self.record_count_label.setText(
-            f"Измерений: {len(self.records)}"
-        )
+        self.pending_table_records.append(record)
 
         self.csv_button.setEnabled(True)
         self.excel_button.setEnabled(True)
 
-        # Keep the latest sample visible.
-        self.table.scrollToBottom()
+    def flush_record_table(self):
+        if not self.pending_table_records:
+            return
+
+        self.table.setUpdatesEnabled(False)
+        try:
+            for record in self.pending_table_records:
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+
+                display_values = [
+                    record[0],
+                    f"{record[1]:.3f}",
+                    *(f"{value:.3f}" for value in record[2:])
+                ]
+
+                for column, value in enumerate(display_values):
+                    item = QTableWidgetItem(value)
+                    if column > 0:
+                        item.setTextAlignment(
+                            Qt.AlignmentFlag.AlignRight |
+                            Qt.AlignmentFlag.AlignVCenter
+                        )
+                    self.table.setItem(row, column, item)
+
+            self.pending_table_records.clear()
+            excess = self.table.rowCount() - self.max_table_rows
+            if excess > 0:
+                self.table.removeRows(0, excess)
+            self.table.scrollToBottom()
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     # ---------------------------------------------------------
     # Statistics
@@ -992,10 +1010,14 @@ class MagnetometerApp(QMainWindow):
             return
 
         try:
-            while self.serial.in_waiting:
+            processed_lines = 0
+            latest_measurement = None
+
+            while self.serial.in_waiting and processed_lines < 500:
                 line = self.serial.readline().decode(
                     "ascii", errors="ignore"
                 ).strip()
+                processed_lines += 1
 
                 parts = line.split(",")
 
@@ -1023,13 +1045,7 @@ class MagnetometerApp(QMainWindow):
                 ):
                     buffer.append(value)
 
-                for label, value in zip(
-                    self.labels, measurements
-                ):
-                    label.setText(f"{value:.3f}")
-
-                self.vector_widget.update_vector(bx, by, bz)
-
+                latest_measurement = measurements
                 self.add_measurement_to_record(measurements)
 
             if (
@@ -1041,13 +1057,19 @@ class MagnetometerApp(QMainWindow):
                     f"Нет ответа на запрос {self.requested_rate} Гц"
                 )
 
-            if self.times:
-                x = list(self.times)
+            now = time.monotonic()
+            if latest_measurement is not None and now - self.last_visual_update >= 0.1:
+                for label, value in zip(self.labels, latest_measurement):
+                    label.setText(f"{value:.3f}")
+                bx, by, bz = latest_measurement[:3]
+                self.vector_widget.update_vector(bx, by, bz)
+                self.last_visual_update = now
 
-                for curve, values in zip(
-                    self.curves, self.values
-                ):
+            if self.times and now - self.last_plot_update >= 0.1:
+                x = list(self.times)
+                for curve, values in zip(self.curves, self.values):
                     curve.setData(x, list(values))
+                self.last_plot_update = now
 
         except (serial.SerialException, OSError) as error:
             self.timer.stop()
@@ -1066,6 +1088,7 @@ class MagnetometerApp(QMainWindow):
             self.connect_button.setText("Подключить")
             self.record_button.setEnabled(False)
             self.rate_box.setEnabled(False)
+            self.table_refresh_timer.stop()
             self.rate_status.setText("Нет соединения")
             self.applied_rate = None
             self.rate_request_time = None
@@ -1079,6 +1102,7 @@ class MagnetometerApp(QMainWindow):
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.table_refresh_timer.stop()
 
         if self.recording:
             self.stop_recording()
