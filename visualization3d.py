@@ -1,9 +1,11 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
+
+import time
 
 import numpy as np
 import pyqtgraph.opengl as gl
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton
@@ -17,6 +19,10 @@ class Vector3DWidget(QWidget):
         self.history = []
         self.max_history = 300
         self.vector_length = 42.0
+        self.current_direction = np.array([0.0, 0.0, 1.0])
+        self.target_direction = self.current_direction.copy()
+        self.last_animation_time = time.monotonic()
+        self.last_trace_update = 0.0
 
         self.setMinimumSize(400, 400)
 
@@ -97,6 +103,11 @@ class Vector3DWidget(QWidget):
             mode="line_strip"
         )
         self.view.addItem(self.trace_item)
+
+        self.animation_timer = QTimer(self)
+        self.animation_timer.setInterval(16)
+        self.animation_timer.timeout.connect(self._animate_vector)
+        self.animation_timer.start()
 
         legend = QHBoxLayout()
         legend.setSpacing(16)
@@ -196,46 +207,49 @@ class Vector3DWidget(QWidget):
     def update_vector(self, bx, by, bz):
         vector = np.array([bx, by, bz], dtype=float)
         magnitude = np.linalg.norm(vector)
-
         if not np.isfinite(magnitude) or magnitude < 1e-9:
             return
+        self.target_direction = vector / magnitude
+        now = time.monotonic()
+        if now - self.last_trace_update >= 0.08:
+            self.history.append(self.target_direction * self.vector_length)
+            if len(self.history) > self.max_history:
+                self.history.pop(0)
+            self.last_trace_update = now
 
-        direction = vector / magnitude
-        endpoint = direction * self.vector_length
-
-        self.vector_item.setData(
-            pos=np.array([
-                [0.0, 0.0, 0.0],
-                endpoint
-            ])
+    def _animate_vector(self):
+        now = time.monotonic()
+        dt = min(now - self.last_animation_time, 0.1)
+        self.last_animation_time = now
+        alpha = 1.0 - np.exp(-dt / 0.12)
+        blended = (
+            self.current_direction * (1.0 - alpha)
+            + self.target_direction * alpha
         )
-
-        # Наконечник стрелки ориентируется вдоль вектора.
+        norm = np.linalg.norm(blended)
+        if norm > 1e-9:
+            self.current_direction = blended / norm
+        direction = self.current_direction
+        endpoint = direction * self.vector_length
+        self.vector_item.setData(
+            pos=np.array([[0.0, 0.0, 0.0], endpoint])
+        )
         helper = np.array([0.0, 0.0, 1.0])
         if abs(np.dot(direction, helper)) > 0.9:
             helper = np.array([0.0, 1.0, 0.0])
-
         side = np.cross(direction, helper)
-        side /= np.linalg.norm(side)
-
+        side_norm = np.linalg.norm(side)
+        if side_norm < 1e-9:
+            return
+        side /= side_norm
         back = endpoint - direction * 6.0
         wing1 = back + side * 2.8
         wing2 = back - side * 2.8
-
         self.arrow_head.setData(
-            pos=np.array([
-                endpoint, wing1,
-                endpoint, wing2
-            ])
+            pos=np.array([endpoint, wing1, endpoint, wing2])
         )
-
-        self.history.append(endpoint.copy())
-        if len(self.history) > self.max_history:
-            self.history.pop(0)
-
-        self.trace_item.setData(
-            pos=np.array(self.history)
-        )
+        if self.history:
+            self.trace_item.setData(pos=np.array(self.history))
 
     def reset_camera(self):
         self.view.setCameraPosition(
