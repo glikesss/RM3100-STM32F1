@@ -184,6 +184,9 @@ class MagnetometerApp(QMainWindow):
         self.statistics_interval.addItem("10 с", 10.0)
         self.statistics_interval.addItem("30 с", 30.0)
         self.statistics_interval.addItem("Только после остановки", 0)
+        self.statistics_interval.setCurrentIndex(
+            self.statistics_interval.findData(0)
+        )
         self.statistics_interval.currentIndexChanged.connect(
             self.reset_statistics_interval
         )
