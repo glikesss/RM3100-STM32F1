@@ -694,6 +694,11 @@ class MagnetometerApp(QMainWindow):
                     str(error)
                 )
 
+        # Close the journal even when autosave fails; keep the partial file
+        # so it can still be recovered on the next launch.
+        if self.recovery_file is not None:
+            self.close_recovery_backup(keep_backup=False)
+
     def reset_statistics_interval(self, index):
         self.last_statistics_update = time.monotonic()
 
