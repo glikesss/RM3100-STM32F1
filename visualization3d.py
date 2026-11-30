@@ -37,6 +37,25 @@ class Vector3DWidget(QWidget):
             "color: #f0f3f8; font-size: 17px; font-weight: 600;"
         )
 
+        self.compass_button = QPushButton("Компас: выкл.")
+        self.compass_button.setCheckable(True)
+        self.compass_button.setCursor(Qt.PointingHandCursor)
+        self.compass_button.toggled.connect(self.set_compass_mode)
+        self.compass_button.setStyleSheet("""
+            QPushButton {
+                color: #dce4ef;
+                background: #303846;
+                border: 1px solid #465267;
+                border-radius: 6px;
+                padding: 6px 12px;
+            }
+            QPushButton:checked {
+                color: #ffffff;
+                background: #245c72;
+                border-color: #36b9df;
+            }
+        """)
+
         self.reset_button = QPushButton("Сбросить вид")
         self.reset_button.setCursor(Qt.PointingHandCursor)
         self.reset_button.clicked.connect(self.reset_camera)
@@ -55,6 +74,7 @@ class Vector3DWidget(QWidget):
 
         header.addWidget(title)
         header.addStretch()
+        header.addWidget(self.compass_button)
         header.addWidget(self.reset_button)
         root.addLayout(header)
 
@@ -103,6 +123,42 @@ class Vector3DWidget(QWidget):
             mode="line_strip"
         )
         self.view.addItem(self.trace_item)
+
+        # Compass convention in the sensor coordinate frame:
+        # +Y = North, +X = East. This is not geographic alignment
+        # until the sensor is physically aligned/calibrated.
+        self.compass_items = []
+        compass_ring = np.array([
+            [18.0 * np.cos(a), 18.0 * np.sin(a), 0.0]
+            for a in np.linspace(0.0, 2.0 * np.pi, 97)
+        ])
+        ring_item = gl.GLLinePlotItem(
+            pos=compass_ring, color=(0.45, 0.78, 0.90, 0.8),
+            width=2, antialias=True, mode="line_strip"
+        )
+        self.view.addItem(ring_item)
+        self.compass_items.append(ring_item)
+
+        for label, position, color in [
+            ("N", (0, 24, 0), (1.0, 0.35, 0.30, 1.0)),
+            ("E", (24, 0, 0), (0.35, 0.90, 0.55, 1.0)),
+            ("S", (0, -24, 0), (0.85, 0.90, 0.98, 1.0)),
+            ("W", (-24, 0, 0), (0.85, 0.90, 0.98, 1.0)),
+        ]:
+            item = gl.GLTextItem(
+                pos=position, text=label, color=color,
+                font=QFont("Segoe UI", 16, QFont.Bold)
+            )
+            self.view.addItem(item)
+            self.compass_items.append(item)
+
+        self.compass_pointer = gl.GLLinePlotItem(
+            pos=np.zeros((2, 3)), color=(1.0, 0.35, 0.25, 1.0),
+            width=3, antialias=True, mode="line_strip"
+        )
+        self.view.addItem(self.compass_pointer)
+        self.compass_items.append(self.compass_pointer)
+        self.set_compass_mode(False)
 
         self.animation_timer = QTimer(self)
         self.animation_timer.setInterval(16)
@@ -204,6 +260,13 @@ class Vector3DWidget(QWidget):
         )
         self.view.addItem(origin)
 
+    def set_compass_mode(self, enabled):
+        for item in self.compass_items:
+            item.setVisible(enabled)
+        self.compass_button.setText(
+            "Компас: вкл." if enabled else "Компас: выкл."
+        )
+
     def update_vector(self, bx, by, bz):
         vector = np.array([bx, by, bz], dtype=float)
         magnitude = np.linalg.norm(vector)
@@ -231,6 +294,15 @@ class Vector3DWidget(QWidget):
             self.current_direction = blended / norm
         direction = self.current_direction
         endpoint = direction * self.vector_length
+        horizontal = np.array([direction[0], direction[1], 0.0])
+        horizontal_norm = np.linalg.norm(horizontal)
+        if horizontal_norm > 1e-8:
+            compass_end = horizontal / horizontal_norm * 25.0
+            self.compass_pointer.setData(
+                pos=np.array([[0.0, 0.0, 0.0], compass_end])
+            )
+        else:
+            self.compass_pointer.setData(pos=np.zeros((2, 3)))
         self.vector_item.setData(
             pos=np.array([[0.0, 0.0, 0.0], endpoint])
         )
