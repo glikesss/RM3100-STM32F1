@@ -1,0 +1,1158 @@
+# -*- coding: utf-8 -*-
+
+import sys
+import time
+import csv
+import os
+import statistics
+
+from pathlib import Path
+from datetime import datetime
+from collections import deque
+
+import serial
+import serial.tools.list_ports
+import pyqtgraph as pg
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout,
+    QHBoxLayout, QLabel, QPushButton, QComboBox,
+    QGridLayout, QGroupBox, QSplitter, QSizePolicy,
+    QTabWidget, QTableWidget, QTableWidgetItem,
+    QFileDialog, QMessageBox, QHeaderView, QCheckBox
+)
+
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+
+from visualization3d import Vector3DWidget
+
+
+class MagnetometerApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+
+        self.setWindowTitle("RM3100 | Magnetometer")
+        self.resize(1500, 950)
+        self.setMinimumSize(1000, 650)
+
+        self.serial = None
+        self.start_time = time.monotonic()
+        self.history_size = 500
+
+        self.times = deque(maxlen=self.history_size)
+        self.values = [
+            deque(maxlen=self.history_size) for _ in range(4)
+        ]
+
+        # Recording state
+        self.recording = False
+        self.recording_start = None
+        self.records = []
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update_data)
+
+        self.record_timer = QTimer(self)
+        self.record_timer.timeout.connect(self.update_record_status)
+
+        self.init_ui()
+        self.refresh_ports()
+
+    def init_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        # Header
+        header = QHBoxLayout()
+
+        title = QLabel("RM3100 Magnetometer")
+        title.setObjectName("appTitle")
+        header.addWidget(title)
+        header.addStretch()
+
+        self.port_box = QComboBox()
+        self.port_box.setMinimumWidth(110)
+
+        refresh_button = QPushButton("Обновить порты")
+        refresh_button.clicked.connect(self.refresh_ports)
+
+        self.connect_button = QPushButton("Подключить")
+        self.connect_button.setObjectName("primaryButton")
+        self.connect_button.clicked.connect(self.toggle_connection)
+
+        header.addWidget(QLabel("COM-порт:"))
+        header.addWidget(self.port_box)
+        header.addWidget(refresh_button)
+        header.addWidget(self.connect_button)
+
+        layout.addLayout(header)
+
+        # Measurement cards
+        metrics = QGridLayout()
+        metrics.setSpacing(10)
+
+        self.labels = []
+        names = ["Bx", "By", "Bz", "Magnitude"]
+
+        for i, name in enumerate(names):
+            group = QGroupBox(name)
+            group_layout = QVBoxLayout(group)
+
+            label = QLabel("0.000")
+            label.setObjectName("metricValue")
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            unit = QLabel("µT")
+            unit.setObjectName("metricUnit")
+            unit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            group_layout.addWidget(label)
+            group_layout.addWidget(unit)
+
+            metrics.addWidget(group, 0, i)
+            self.labels.append(label)
+
+        layout.addLayout(metrics)
+
+        # Recording controls
+        recording_group = QGroupBox("Запись измерений")
+        recording_layout = QHBoxLayout(recording_group)
+
+        self.record_button = QPushButton("● Начать запись")
+        self.record_button.setObjectName("recordButton")
+        self.record_button.setEnabled(False)
+        self.record_button.clicked.connect(self.start_recording)
+
+        self.stop_button = QPushButton("■ Остановить")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_recording)
+
+        self.csv_button = QPushButton("Экспорт CSV")
+        self.csv_button.setEnabled(False)
+        self.csv_button.clicked.connect(self.export_csv)
+
+        self.excel_button = QPushButton("Экспорт Excel")
+        self.excel_button.setEnabled(False)
+        self.excel_button.clicked.connect(self.export_excel)
+
+        self.record_count_label = QLabel("Измерений: 0")
+        self.record_time_label = QLabel("Время записи: 00:00:00")
+
+        self.statistics_enabled = QCheckBox("Статистика в экспорте")
+        self.statistics_enabled.setChecked(True)
+
+        self.statistics_interval = QComboBox()
+        self.statistics_interval.addItem("0,5 с", 0.5)
+        self.statistics_interval.addItem("1 с", 1.0)
+        self.statistics_interval.addItem("2 с", 2.0)
+        self.statistics_interval.addItem("5 с", 5.0)
+        self.statistics_interval.addItem("10 с", 10.0)
+        self.statistics_interval.addItem("30 с", 30.0)
+        self.statistics_interval.addItem("Только после остановки", 0)
+        self.statistics_interval.currentIndexChanged.connect(
+            self.reset_statistics_interval
+        )
+
+        recording_layout.addWidget(self.record_button)
+        recording_layout.addWidget(self.stop_button)
+        recording_layout.addSpacing(12)
+        recording_layout.addWidget(self.record_count_label)
+        recording_layout.addWidget(self.record_time_label)
+        recording_layout.addWidget(self.statistics_enabled)
+        recording_layout.addWidget(QLabel("Интервал:"))
+        recording_layout.addWidget(self.statistics_interval)
+        recording_layout.addStretch()
+        recording_layout.addWidget(self.csv_button)
+        recording_layout.addWidget(self.excel_button)
+
+        layout.addWidget(recording_group)
+
+        # Tabs
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+
+        # Monitoring tab
+        monitor_tab = QWidget()
+        monitor_layout = QVBoxLayout(monitor_tab)
+        monitor_layout.setContentsMargins(0, 6, 0, 0)
+
+        self.plot_panel = QWidget()
+        plot_layout = QVBoxLayout(self.plot_panel)
+        plot_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.plot = pg.PlotWidget()
+        self.plot.setBackground("#171c26")
+        self.plot.setLabel("left", "Magnetic field", units="µT")
+        self.plot.setLabel("bottom", "Time", units="s")
+        self.plot.showGrid(x=True, y=True, alpha=0.25)
+        self.plot.addLegend()
+        self.plot.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding
+        )
+
+        colors = ["#ff6666", "#62d68b", "#62a6ff", "#eeeeee"]
+        self.curves = []
+
+        for name, color in zip(names, colors):
+            curve = self.plot.plot(
+                pen=pg.mkPen(color, width=2),
+                name=name
+            )
+            self.curves.append(curve)
+
+        plot_layout.addWidget(self.plot)
+
+        self.vector_widget = Vector3DWidget()
+
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(self.plot_panel)
+        self.splitter.addWidget(self.vector_widget)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([700, 700])
+
+        monitor_layout.addWidget(self.splitter, 1)
+
+        controls = QHBoxLayout()
+
+        controls.addWidget(QLabel("Режим отображения:"))
+
+        self.split_button = QPushButton("Рядом")
+        self.plot_button = QPushButton("Только графики")
+        self.view3d_button = QPushButton("Только 3D")
+
+        self.split_button.clicked.connect(
+            lambda: self.set_view_mode("split")
+        )
+        self.plot_button.clicked.connect(
+            lambda: self.set_view_mode("plot")
+        )
+        self.view3d_button.clicked.connect(
+            lambda: self.set_view_mode("3d")
+        )
+
+        controls.addWidget(self.split_button)
+        controls.addWidget(self.plot_button)
+        controls.addWidget(self.view3d_button)
+        controls.addStretch()
+
+        self.status = QLabel("Отключено")
+        self.status.setObjectName("statusLabel")
+        controls.addWidget(self.status)
+
+        monitor_layout.addLayout(controls)
+
+        self.tabs.addTab(monitor_tab, "Мониторинг")
+
+        # Measurement table tab
+        table_tab = QWidget()
+        table_layout = QVBoxLayout(table_tab)
+
+        table_info = QLabel(
+            "Здесь отображаются измерения текущей записи. "
+            "Таблица сохраняется при остановке записи."
+        )
+        table_info.setStyleSheet("color: #9ba8ba;")
+        table_layout.addWidget(table_info)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels([
+            "Дата и время",
+            "Время записи, с",
+            "Bx, µT",
+            "By, µT",
+            "Bz, µT",
+            "Модуль, µT"
+        ])
+
+        self.table.setAlternatingRowColors(True)
+        self.table.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers
+        )
+        self.table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows
+        )
+        self.table.setSelectionMode(
+            QTableWidget.SelectionMode.ExtendedSelection
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.table.horizontalHeader().setStretchLastSection(True)
+
+        table_layout.addWidget(self.table)
+
+        self.tabs.addTab(table_tab, "Таблица измерений")
+
+        # Statistics tab
+        stats_tab = QWidget()
+        stats_layout = QVBoxLayout(stats_tab)
+
+        stats_description = QLabel(
+            "Статистика текущей записи. "
+            "Используется выборочное стандартное отклонение."
+        )
+        stats_description.setStyleSheet("color: #9ba8ba;")
+        stats_layout.addWidget(stats_description)
+
+        self.statistics_table = QTableWidget(10, 5)
+        self.statistics_table.setHorizontalHeaderLabels([
+            "Показатель", "Bx (µT)", "By (µT)",
+            "Bz (µT)", "Magnitude (µT)"
+        ])
+        self.statistics_table.verticalHeader().setVisible(False)
+        self.statistics_table.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers
+        )
+        self.statistics_table.setAlternatingRowColors(True)
+        self.statistics_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+        )
+        self.statistics_table.verticalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+
+        stats_layout.addWidget(self.statistics_table)
+        self.tabs.addTab(stats_tab, "Статистика")
+
+        self.set_view_mode("split")
+
+    # ---------------------------------------------------------
+    # View
+    # ---------------------------------------------------------
+
+    def set_view_mode(self, mode):
+        if mode == "split":
+            self.plot_panel.show()
+            self.vector_widget.show()
+            self.splitter.setSizes([700, 700])
+
+        elif mode == "plot":
+            self.vector_widget.hide()
+            self.plot_panel.show()
+            self.splitter.setSizes([1, 0])
+
+        elif mode == "3d":
+            self.plot_panel.hide()
+            self.vector_widget.show()
+            self.splitter.setSizes([0, 1])
+
+    # ---------------------------------------------------------
+    # Serial connection
+    # ---------------------------------------------------------
+
+    def refresh_ports(self):
+        if self.serial is not None:
+            return
+
+        current = self.port_box.currentText()
+        self.port_box.clear()
+
+        for port in serial.tools.list_ports.comports():
+            self.port_box.addItem(port.device)
+
+        index = self.port_box.findText(current)
+        if index >= 0:
+            self.port_box.setCurrentIndex(index)
+
+    def toggle_connection(self):
+        if self.serial is not None:
+            self.timer.stop()
+
+            if self.recording:
+                self.stop_recording()
+
+            try:
+                self.serial.close()
+            except (serial.SerialException, OSError):
+                pass
+
+            self.serial = None
+
+            self.connect_button.setText("Подключить")
+            self.record_button.setEnabled(False)
+            self.status.setText("Отключено")
+            return
+
+        port = self.port_box.currentText()
+
+        if not port:
+            self.status.setText("COM-порт не найден")
+            return
+
+        try:
+            self.serial = serial.Serial(
+                port,
+                115200,
+                timeout=0.01
+            )
+            self.serial.reset_input_buffer()
+
+            self.start_time = time.monotonic()
+            self.timer.start(20)
+
+            self.connect_button.setText("Отключить")
+            self.record_button.setEnabled(True)
+            self.status.setText(f"Подключено: {port}")
+
+        except (serial.SerialException, OSError) as error:
+            self.serial = None
+            self.status.setText(f"Ошибка: {error}")
+
+    # ---------------------------------------------------------
+    # Recording
+    # ---------------------------------------------------------
+
+    def start_recording(self):
+        if self.serial is None:
+            return
+
+        self.recording = True
+        self.recording_start = time.monotonic()
+        self.last_statistics_update = 0
+
+        self.records.clear()
+        self.table.setRowCount(0)
+        self.statistics_table.clearContents()
+
+        self.record_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+
+        self.csv_button.setEnabled(False)
+        self.excel_button.setEnabled(False)
+
+        self.record_count_label.setText("Измерений: 0")
+        self.record_time_label.setText("Время записи: 00:00:00")
+
+        self.record_timer.start(500)
+        self.status.setText("Идёт запись измерений")
+
+    def stop_recording(self, auto_save=True):
+        if not self.recording:
+            return
+
+        self.recording = False
+        self.record_timer.stop()
+
+        self.record_button.setEnabled(self.serial is not None)
+        self.stop_button.setEnabled(False)
+
+        has_records = bool(self.records)
+
+        if has_records:
+            self.update_statistics_table()
+
+        self.csv_button.setEnabled(has_records)
+        self.excel_button.setEnabled(has_records)
+
+        self.status.setText("Запись остановлена")
+
+        if auto_save and has_records:
+            try:
+                path = self.save_csv_automatic()
+                self.status.setText(
+                    f"Запись сохранена: {path.name}"
+                )
+            except (OSError, csv.Error) as error:
+                QMessageBox.warning(
+                    self,
+                    "Ошибка автосохранения",
+                    str(error)
+                )
+
+    def reset_statistics_interval(self, index):
+        self.last_statistics_update = time.monotonic()
+
+        if self.recording and self.records:
+            self.update_statistics_table()
+
+    def update_record_status(self):
+        if not self.recording or self.recording_start is None:
+            return
+
+        elapsed = int(time.monotonic() - self.recording_start)
+
+        hours = elapsed // 3600
+        minutes = (elapsed % 3600) // 60
+        seconds = elapsed % 60
+
+        self.record_time_label.setText(
+            f"Время записи: {hours:02}:{minutes:02}:{seconds:02}"
+        )
+        self.record_count_label.setText(
+            f"Измерений: {len(self.records)}"
+        )
+
+        interval = self.statistics_interval.currentData()
+
+        if (
+            self.recording
+            and self.records
+            and interval > 0
+            and time.monotonic() - self.last_statistics_update >= interval
+        ):
+            self.update_statistics_table()
+            self.last_statistics_update = time.monotonic()
+
+    def add_measurement_to_record(self, measurements):
+        if not self.recording:
+            return
+
+        elapsed = time.monotonic() - self.recording_start
+        timestamp = datetime.now().astimezone().isoformat(
+            timespec="milliseconds"
+        )
+
+        record = (
+            timestamp,
+            elapsed,
+            *measurements
+        )
+
+        self.records.append(record)
+
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+
+        display_values = [
+            timestamp,
+            f"{elapsed:.3f}",
+            *(f"{value:.3f}" for value in measurements)
+        ]
+
+        for column, value in enumerate(display_values):
+            item = QTableWidgetItem(value)
+
+            if column > 0:
+                item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight |
+                    Qt.AlignmentFlag.AlignVCenter
+                )
+
+            self.table.setItem(row, column, item)
+
+        self.record_count_label.setText(
+            f"Измерений: {len(self.records)}"
+        )
+
+        self.csv_button.setEnabled(True)
+        self.excel_button.setEnabled(True)
+
+        # Keep the latest sample visible.
+        self.table.scrollToBottom()
+
+    # ---------------------------------------------------------
+    # Statistics
+    # ---------------------------------------------------------
+
+    def calculate_statistics(self):
+        if not self.records:
+            return []
+
+        names = ["Bx", "By", "Bz", "Magnitude"]
+        result = []
+
+        for index, name in enumerate(names):
+            data = [
+                record[index + 2]
+                for record in self.records
+            ]
+
+            count = len(data)
+            mean = statistics.mean(data)
+            std = statistics.stdev(data) if count > 1 else None
+            variance = statistics.variance(data) if count > 1 else None
+
+            relative = None
+            if std is not None and abs(mean) > 1e-12:
+                relative = std / abs(mean) * 100.0
+
+            result.append({
+                "name": name,
+                "count": count,
+                "mean": mean,
+                "std": std,
+                "variance": variance,
+                "minimum": min(data),
+                "maximum": max(data),
+                "range": max(data) - min(data),
+                "median": statistics.median(data),
+                "standard_error": (
+                    std / (count ** 0.5) if std is not None else None
+                ),
+                "relative": relative
+            })
+
+        return result
+
+    def update_statistics_table(self):
+        results = self.calculate_statistics()
+
+        if not results:
+            return
+
+        rows = [
+            ("Количество", "count"),
+            ("Среднее", "mean"),
+            ("Стандартное отклонение", "std"),
+            ("Дисперсия", "variance"),
+            ("Минимум", "minimum"),
+            ("Максимум", "maximum"),
+            ("Размах", "range"),
+            ("Медиана", "median"),
+            ("Стандартная ошибка среднего", "standard_error"),
+            ("Относительное отклонение (%)", "relative")
+        ]
+
+        for row, (label, key) in enumerate(rows):
+            self.statistics_table.setItem(
+                row, 0, QTableWidgetItem(label)
+            )
+
+            for column, result in enumerate(results, start=1):
+                value = result[key]
+
+                if value is None:
+                    text = "—"
+                elif key == "count":
+                    text = str(value)
+                else:
+                    text = f"{value:.6f}"
+
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight |
+                    Qt.AlignmentFlag.AlignVCenter
+                )
+
+                self.statistics_table.setItem(row, column, item)
+
+    def write_statistics_csv(self, path):
+        results = self.calculate_statistics()
+
+        with open(path, "w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.writer(file, delimiter=";")
+
+            writer.writerow(["Parameter", "Bx", "By", "Bz", "Magnitude"])
+
+            rows = [
+                ("Count", "count"),
+                ("Mean (uT)", "mean"),
+                ("Standard deviation (uT)", "std"),
+                ("Variance (uT^2)", "variance"),
+                ("Minimum (uT)", "minimum"),
+                ("Maximum (uT)", "maximum"),
+                ("Range (uT)", "range"),
+                ("Median (uT)", "median"),
+                ("Standard error (uT)", "standard_error"),
+                ("Relative deviation (%)", "relative")
+            ]
+
+            for label, key in rows:
+                values = []
+
+                for result in results:
+                    value = result[key]
+                    values.append(
+                        "" if value is None else f"{value:.6f}"
+                    )
+
+                writer.writerow([label, *values])
+    # ---------------------------------------------------------
+    # CSV export
+    # ---------------------------------------------------------
+
+    def write_csv(self, path):
+        with open(path, "w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.writer(file, delimiter=";")
+
+            writer.writerow([
+                "Timestamp",
+                "Elapsed time (s)",
+                "Bx (uT)",
+                "By (uT)",
+                "Bz (uT)",
+                "Magnitude (uT)"
+            ])
+
+            for record in self.records:
+                writer.writerow([
+                    record[0],
+                    f"{record[1]:.6f}",
+                    *(f"{value:.6f}" for value in record[2:])
+                ])
+
+        if self.statistics_enabled.isChecked():
+            stats_path = Path(path).with_name(
+                Path(path).stem + "_statistics.csv"
+            )
+            self.write_statistics_csv(stats_path)
+
+    def save_csv_automatic(self):
+        folder = Path("records")
+        folder.mkdir(parents=True, exist_ok=True)
+
+        filename = datetime.now().strftime(
+            "RM3100_%Y%m%d_%H%M%S.csv"
+        )
+
+        path = folder / filename
+        self.write_csv(path)
+
+        return path
+
+    def export_csv(self):
+        if not self.records:
+            return
+
+        filename = datetime.now().strftime(
+            "RM3100_%Y%m%d_%H%M%S.csv"
+        )
+
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Экспорт измерений в CSV",
+            filename,
+            "CSV files (*.csv)"
+        )
+
+        if not path:
+            return
+
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+
+        try:
+            self.write_csv(path)
+            QMessageBox.information(
+                self,
+                "Экспорт завершён",
+                f"Файл сохранён:\n{path}"
+            )
+        except (OSError, csv.Error) as error:
+            QMessageBox.critical(
+                self,
+                "Ошибка экспорта",
+                str(error)
+            )
+
+    # ---------------------------------------------------------
+    # Excel export
+    # ---------------------------------------------------------
+
+    def export_excel(self):
+        if not self.records:
+            return
+
+        filename = datetime.now().strftime(
+            "RM3100_%Y%m%d_%H%M%S.xlsx"
+        )
+
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Экспорт измерений в Excel",
+            filename,
+            "Excel files (*.xlsx)"
+        )
+
+        if not path:
+            return
+
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+
+        try:
+            self.write_excel(path)
+
+            QMessageBox.information(
+                self,
+                "Экспорт завершён",
+                f"Файл сохранён:\n{path}"
+            )
+
+        except (OSError, ValueError, PermissionError) as error:
+            QMessageBox.critical(
+                self,
+                "Ошибка экспорта",
+                str(error)
+            )
+
+    def write_excel(self, path):
+        workbook = Workbook()
+
+        sheet = workbook.active
+        sheet.title = "Measurements"
+
+        headers = [
+            "Timestamp",
+            "Elapsed time (s)",
+            "Bx (µT)",
+            "By (µT)",
+            "Bz (µT)",
+            "Magnitude (µT)"
+        ]
+
+        sheet.append(headers)
+
+        for record in self.records:
+            sheet.append([
+                record[0],
+                round(record[1], 6),
+                *(round(value, 6) for value in record[2:])
+            ])
+
+        header_fill = PatternFill(
+            "solid",
+            fgColor="26364D"
+        )
+
+        for cell in sheet[1]:
+            cell.font = Font(
+                bold=True,
+                color="FFFFFF"
+            )
+            cell.fill = header_fill
+            cell.alignment = Alignment(
+                horizontal="center"
+            )
+
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+
+        widths = [30, 20, 15, 15, 15, 18]
+
+        for index, width in enumerate(widths, start=1):
+            sheet.column_dimensions[
+                chr(64 + index)
+            ].width = width
+
+        # Summary sheet
+        summary = workbook.create_sheet("Summary")
+
+        summary.append(["Parameter", "Value"])
+
+        summary_data = [
+            ("Number of measurements", len(self.records)),
+            (
+                "Recording duration (s)",
+                round(self.records[-1][1] - self.records[0][1], 3)
+            )
+        ]
+
+        names = ["Bx", "By", "Bz", "Magnitude"]
+
+        for index, name in enumerate(names):
+            values = [record[index + 2] for record in self.records]
+
+            summary_data.extend([
+                (f"{name} mean (µT)", statistics.mean(values)),
+                (f"{name} minimum (µT)", min(values)),
+                (f"{name} maximum (µT)", max(values)),
+                (
+                    f"{name} standard deviation (µT)",
+                    statistics.stdev(values) if len(values) > 1 else 0
+                )
+            ])
+
+        for item in summary_data:
+            summary.append(list(item))
+
+        for cell in summary[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = header_fill
+
+        summary.column_dimensions["A"].width = 34
+        summary.column_dimensions["B"].width = 22
+
+        if self.statistics_enabled.isChecked():
+            stats_sheet = workbook.create_sheet("Statistics")
+
+            stats_sheet.append([
+                "Parameter", "Bx (µT)", "By (µT)",
+                "Bz (µT)", "Magnitude (µT)"
+            ])
+
+            results = self.calculate_statistics()
+
+            stat_rows = [
+                ("Count", "count"),
+                ("Mean", "mean"),
+                ("Standard deviation", "std"),
+                ("Variance", "variance"),
+                ("Minimum", "minimum"),
+                ("Maximum", "maximum"),
+                ("Range", "range"),
+                ("Median", "median"),
+                ("Standard error", "standard_error"),
+                ("Relative deviation (%)", "relative")
+            ]
+
+            for label, key in stat_rows:
+                row = [label]
+
+                for result in results:
+                    value = result[key]
+                    row.append(
+                        None if value is None else round(value, 6)
+                    )
+
+                stats_sheet.append(row)
+
+            for cell in stats_sheet[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = header_fill
+
+            stats_sheet.column_dimensions["A"].width = 32
+
+            for column in ["B", "C", "D", "E"]:
+                stats_sheet.column_dimensions[column].width = 20
+
+            stats_sheet.freeze_panes = "B2"
+
+        workbook.save(path)
+
+    # ---------------------------------------------------------
+    # Data acquisition
+    # ---------------------------------------------------------
+
+    def update_data(self):
+        if self.serial is None:
+            return
+
+        try:
+            while self.serial.in_waiting:
+                line = self.serial.readline().decode(
+                    "ascii", errors="ignore"
+                ).strip()
+
+                parts = line.split(",")
+
+                if len(parts) != 4:
+                    continue
+
+                try:
+                    bx, by, bz, magnitude = map(float, parts)
+                except ValueError:
+                    continue
+
+                measurements = (bx, by, bz, magnitude)
+
+                if not all(
+                    abs(value) < 1e6 for value in measurements
+                ):
+                    continue
+
+                t = time.monotonic() - self.start_time
+                self.times.append(t)
+
+                for buffer, value in zip(
+                    self.values, measurements
+                ):
+                    buffer.append(value)
+
+                for label, value in zip(
+                    self.labels, measurements
+                ):
+                    label.setText(f"{value:.3f}")
+
+                self.vector_widget.update_vector(bx, by, bz)
+
+                self.add_measurement_to_record(measurements)
+
+            if self.times:
+                x = list(self.times)
+
+                for curve, values in zip(
+                    self.curves, self.values
+                ):
+                    curve.setData(x, list(values))
+
+        except (serial.SerialException, OSError) as error:
+            self.timer.stop()
+
+            if self.recording:
+                self.stop_recording()
+
+            if self.serial is not None:
+                try:
+                    self.serial.close()
+                except (serial.SerialException, OSError):
+                    pass
+
+            self.serial = None
+
+            self.connect_button.setText("Подключить")
+            self.record_button.setEnabled(False)
+            self.status.setText(
+                f"Ошибка соединения: {error}"
+            )
+
+    # ---------------------------------------------------------
+    # Shutdown
+    # ---------------------------------------------------------
+
+    def closeEvent(self, event):
+        self.timer.stop()
+
+        if self.recording:
+            self.stop_recording()
+
+        if self.serial is not None:
+            try:
+                self.serial.close()
+            except (serial.SerialException, OSError):
+                pass
+
+        event.accept()
+
+
+def apply_style(app):
+    app.setFont(QFont("Segoe UI", 10))
+
+    app.setStyleSheet("""
+        QMainWindow, QWidget {
+            background-color: #11151d;
+            color: #e6eaf0;
+        }
+
+        QLabel {
+            color: #e6eaf0;
+        }
+
+        QLabel#appTitle {
+            font-size: 22px;
+            font-weight: 600;
+        }
+
+        QLabel#metricValue {
+            font-size: 27px;
+            font-weight: 600;
+            color: #ffffff;
+            padding-top: 8px;
+        }
+
+        QLabel#metricUnit {
+            color: #9ba8ba;
+            padding-bottom: 5px;
+        }
+
+        QLabel#statusLabel {
+            color: #8fd6a7;
+            padding-left: 10px;
+        }
+
+        QGroupBox {
+            background-color: #1b2230;
+            border: 1px solid #303b4d;
+            border-radius: 9px;
+            margin-top: 10px;
+            padding: 8px;
+            font-weight: 600;
+        }
+
+        QGroupBox::title {
+            subcontrol-origin: margin;
+            left: 12px;
+            padding: 0 5px;
+        }
+
+        QPushButton, QComboBox {
+            background-color: #252e3d;
+            border: 1px solid #3b485c;
+            border-radius: 6px;
+            padding: 8px 12px;
+            min-height: 20px;
+        }
+
+        QPushButton:hover {
+            background-color: #34445a;
+        }
+
+        QPushButton:disabled {
+            color: #687386;
+            background-color: #1b2230;
+        }
+
+        QPushButton#primaryButton {
+            background-color: #2867c7;
+            border-color: #2867c7;
+        }
+
+        QPushButton#primaryButton:hover {
+            background-color: #367bdd;
+        }
+
+        QPushButton#recordButton {
+            background-color: #8d303b;
+            border-color: #a94250;
+        }
+
+        QPushButton#recordButton:hover {
+            background-color: #ae3948;
+        }
+
+        QComboBox {
+            min-width: 90px;
+        }
+
+        QSplitter::handle {
+            background-color: #303b4d;
+            width: 4px;
+        }
+
+        QTabWidget::pane {
+            border: 1px solid #303b4d;
+            border-radius: 6px;
+            top: -1px;
+        }
+
+        QTabBar::tab {
+            background: #1b2230;
+            color: #aeb9ca;
+            padding: 9px 18px;
+            margin-right: 3px;
+            border-top-left-radius: 6px;
+            border-top-right-radius: 6px;
+        }
+
+        QTabBar::tab:selected {
+            background: #2867c7;
+            color: white;
+        }
+
+        QTableWidget {
+            background-color: #171c26;
+            alternate-background-color: #1d2532;
+            gridline-color: #303b4d;
+            border: 1px solid #303b4d;
+            selection-background-color: #28558c;
+        }
+
+        QHeaderView::section {
+            background-color: #26364d;
+            color: white;
+            padding: 7px;
+            border: none;
+            border-right: 1px solid #3b485c;
+        }
+    """)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    apply_style(app)
+
+    window = MagnetometerApp()
+    window.show()
+
+    sys.exit(app.exec())
