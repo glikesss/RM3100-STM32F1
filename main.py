@@ -444,7 +444,7 @@ class MagnetometerApp(QMainWindow):
             return
 
         try:
-            self.serial.write(f"RATE={int(rate)}\\n".encode("ascii"))
+            self.serial.write(f"RATE={int(rate)}\n".encode("ascii"))
             self.serial.flush()
             self.requested_rate = int(rate)
             self.rate_request_time = time.monotonic()
