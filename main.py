@@ -41,6 +41,9 @@ class MagnetometerApp(QMainWindow):
         self.serial = None
         self.start_time = time.monotonic()
         self.history_size = 500
+        self.requested_rate = 20
+        self.applied_rate = None
+        self.rate_request_time = None
 
         self.times = deque(maxlen=self.history_size)
         self.values = [
@@ -91,6 +94,22 @@ class MagnetometerApp(QMainWindow):
         header.addWidget(self.port_box)
         header.addWidget(refresh_button)
         header.addWidget(self.connect_button)
+
+        header.addSpacing(12)
+        header.addWidget(QLabel("Частота:"))
+        self.rate_box = QComboBox()
+        self.rate_box.setMinimumWidth(85)
+        for rate in (1, 2, 5, 10, 20, 25, 50, 100):
+            self.rate_box.addItem(f"{rate} Гц", rate)
+        self.rate_box.setCurrentIndex(self.rate_box.findData(20))
+        self.rate_box.setEnabled(False)
+        self.rate_box.currentIndexChanged.connect(
+            self.apply_measurement_rate
+        )
+        header.addWidget(self.rate_box)
+
+        self.rate_status = QLabel("Не подключено")
+        header.addWidget(self.rate_status)
 
         layout.addLayout(header)
 
@@ -381,6 +400,10 @@ class MagnetometerApp(QMainWindow):
 
             self.connect_button.setText("Подключить")
             self.record_button.setEnabled(False)
+            self.rate_box.setEnabled(False)
+            self.rate_status.setText("Не подключено")
+            self.applied_rate = None
+            self.rate_request_time = None
             self.status.setText("Отключено")
             return
 
@@ -403,11 +426,50 @@ class MagnetometerApp(QMainWindow):
 
             self.connect_button.setText("Отключить")
             self.record_button.setEnabled(True)
+            self.rate_box.setEnabled(True)
+            self.rate_status.setText("Отправка команды...")
             self.status.setText(f"Подключено: {port}")
+            QTimer.singleShot(500, self.apply_measurement_rate)
 
         except (serial.SerialException, OSError) as error:
             self.serial = None
             self.status.setText(f"Ошибка: {error}")
+
+    def apply_measurement_rate(self, *_):
+        if self.serial is None:
+            return
+
+        rate = self.rate_box.currentData()
+        if rate is None:
+            return
+
+        try:
+            self.serial.write(f"RATE={int(rate)}\\n".encode("ascii"))
+            self.serial.flush()
+            self.requested_rate = int(rate)
+            self.rate_request_time = time.monotonic()
+            self.rate_status.setText(f"Запрошено: {rate} Гц")
+        except (serial.SerialException, OSError) as error:
+            self.rate_status.setText("Ошибка отправки")
+            self.status.setText(f"Ошибка команды частоты: {error}")
+
+    def handle_device_message(self, line):
+        parts = line.split(",")
+
+        if len(parts) >= 3 and parts[0] == "ACK" and parts[1] == "RATE":
+            try:
+                rate = int(parts[2])
+            except ValueError:
+                return
+
+            self.applied_rate = rate
+            self.rate_request_time = None
+            self.rate_status.setText(f"Установлено: {rate} Гц")
+            return
+
+        if parts and parts[0] == "ERROR":
+            self.rate_request_time = None
+            self.rate_status.setText(f"Ошибка STM32: {','.join(parts[1:])}")
 
     # ---------------------------------------------------------
     # Recording
@@ -938,6 +1000,7 @@ class MagnetometerApp(QMainWindow):
                 parts = line.split(",")
 
                 if len(parts) != 4:
+                    self.handle_device_message(line)
                     continue
 
                 try:
@@ -969,6 +1032,15 @@ class MagnetometerApp(QMainWindow):
 
                 self.add_measurement_to_record(measurements)
 
+            if (
+                self.rate_request_time is not None
+                and time.monotonic() - self.rate_request_time > 2.0
+            ):
+                self.rate_request_time = None
+                self.rate_status.setText(
+                    f"Нет ответа на запрос {self.requested_rate} Гц"
+                )
+
             if self.times:
                 x = list(self.times)
 
@@ -993,6 +1065,10 @@ class MagnetometerApp(QMainWindow):
 
             self.connect_button.setText("Подключить")
             self.record_button.setEnabled(False)
+            self.rate_box.setEnabled(False)
+            self.rate_status.setText("Нет соединения")
+            self.applied_rate = None
+            self.rate_request_time = None
             self.status.setText(
                 f"Ошибка соединения: {error}"
             )
