@@ -85,6 +85,13 @@ class Vector3DWidget(QWidget):
         subtitle.setStyleSheet("color: #9ba8ba; font-size: 11px;")
         root.addWidget(subtitle)
 
+        self.angle_label = QLabel("Азимут: —    Угол места: —")
+        self.angle_label.setStyleSheet(
+            "color: #dce4ef; font-size: 12px; font-weight: 600; "
+            "padding: 3px 0;"
+        )
+        root.addWidget(self.angle_label)
+
         self.view = gl.GLViewWidget()
         self.view.setBackgroundColor("#151b26")
         self.view.setCameraPosition(
@@ -140,10 +147,14 @@ class Vector3DWidget(QWidget):
         self.compass_items.append(ring_item)
 
         for label, position, color in [
-            ("N", (0, 24, 0), (1.0, 0.35, 0.30, 1.0)),
-            ("E", (24, 0, 0), (0.35, 0.90, 0.55, 1.0)),
-            ("S", (0, -24, 0), (0.85, 0.90, 0.98, 1.0)),
-            ("W", (-24, 0, 0), (0.85, 0.90, 0.98, 1.0)),
+            ("С", (0, 24, 0), (1.0, 0.35, 0.30, 1.0)),
+            ("СВ", (17, 17, 0), (0.75, 0.84, 0.94, 1.0)),
+            ("В", (24, 0, 0), (0.35, 0.90, 0.55, 1.0)),
+            ("ЮВ", (17, -17, 0), (0.75, 0.84, 0.94, 1.0)),
+            ("Ю", (0, -24, 0), (0.85, 0.90, 0.98, 1.0)),
+            ("ЮЗ", (-17, -17, 0), (0.75, 0.84, 0.94, 1.0)),
+            ("З", (-24, 0, 0), (0.85, 0.90, 0.98, 1.0)),
+            ("СЗ", (-17, 17, 0), (0.75, 0.84, 0.94, 1.0)),
         ]:
             item = gl.GLTextItem(
                 pos=position, text=label, color=color,
@@ -301,8 +312,17 @@ class Vector3DWidget(QWidget):
             self.compass_pointer.setData(
                 pos=np.array([[0.0, 0.0, 0.0], compass_end])
             )
+            azimuth = (np.degrees(np.arctan2(direction[0], direction[1])) + 360.0) % 360.0
+            azimuth_text = f"{azimuth:06.2f}°"
         else:
             self.compass_pointer.setData(pos=np.zeros((2, 3)))
+            azimuth_text = "не определён"
+
+        elevation = np.degrees(np.arctan2(direction[2], horizontal_norm))
+        self.angle_label.setText(
+            f"Азимут A: {azimuth_text}    "
+            f"Угол места ε: {elevation:+.2f}°"
+        )
         self.vector_item.setData(
             pos=np.array([[0.0, 0.0, 0.0], endpoint])
         )
