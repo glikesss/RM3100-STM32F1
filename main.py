@@ -286,8 +286,8 @@ class MagnetometerApp(QMainWindow):
         table_layout = QVBoxLayout(table_tab)
 
         table_info = QLabel(
-            "Здесь отображаются измерения текущей записи. "
-            "Таблица сохраняется при остановке записи."
+            "Показаны последние 2000 измерений для плавной работы интерфейса. "
+            "Полная запись без ограничений сохраняется в CSV и Excel."
         )
         table_info.setStyleSheet("color: #9ba8ba;")
         table_layout.addWidget(table_info)
