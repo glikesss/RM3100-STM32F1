@@ -17,6 +17,7 @@
 #define STATUS_REG  0x34
 #define REVID_REG   0x36
 #define MEAS_REG    0x24
+#define MAX_MEASUREMENT_RATE 100
 
 const float GAIN = 75.0f;
 
@@ -258,8 +259,9 @@ void processCommand(char *command) {
 
   int newRate = atoi(command + 5);
 
-  if (newRate < 1 || newRate > 100) {
-    Serial.println("ERROR,RATE_RANGE,1-100");
+  if (newRate < 1 || newRate > MAX_MEASUREMENT_RATE) {
+    Serial.print("ERROR,RATE_RANGE,1-");
+    Serial.println(MAX_MEASUREMENT_RATE);
     ledPattern(5, 40, 40);
     return;
   }
@@ -496,6 +498,8 @@ void setup() {
 
   Serial.println("INFO,RM3100_READY");
   Serial.println("INFO,DEFAULT_RATE,20");
+  Serial.print("INFO,MAX_RATE,");
+  Serial.println(MAX_MEASUREMENT_RATE);
 
   // Sensor detected: two pulses.
 
