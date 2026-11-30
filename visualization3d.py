@@ -263,6 +263,25 @@ class Vector3DWidget(QWidget):
             )
             self.view.addItem(text)
 
+        # Cardinal directions are attached directly to the positive and
+        # negative ends of the sensor X/Y axes in the 3D scene.
+        direction_labels = [
+            ("Восток", (59, 0, 0), (1.0, 0.48, 0.40, 1.0)),
+            ("Запад", (-59, 0, 0), (1.0, 0.48, 0.40, 1.0)),
+            ("Север", (0, 59, 0), (0.40, 0.95, 0.58, 1.0)),
+            ("Юг", (0, -59, 0), (0.40, 0.95, 0.58, 1.0)),
+            ("Вверх", (0, 0, 59), (0.48, 0.70, 1.0, 1.0)),
+            ("Вниз", (0, 0, -59), (0.48, 0.70, 1.0, 1.0)),
+        ]
+        for label, position, color in direction_labels:
+            direction_text = gl.GLTextItem(
+                pos=position,
+                text=label,
+                color=color,
+                font=QFont("Segoe UI", 11, QFont.Bold)
+            )
+            self.view.addItem(direction_text)
+
         origin = gl.GLTextItem(
             pos=(0, 0, 0),
             text="0",
