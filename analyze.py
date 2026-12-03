@@ -123,22 +123,22 @@ def main() -> None:
     coverage = np.linalg.eigvalsh(np.cov(directions.T))
     coverage /= coverage.sum()
 
-    print("\\n--- HARD IRON CENTER ---")
+    print("\n--- HARD IRON CENTER ---")
     print(np.round(center, 3))
 
-    print("\\n--- SOFT IRON MATRIX ---")
+    print("\n--- SOFT IRON MATRIX ---")
     print(np.round(M, 6))
 
-    print("\\n--- CORRECTED FIELD ---")
+    print("\n--- CORRECTED FIELD ---")
     print(f"Mean magnitude: {norms.mean():.2f}")
     print(f"Std deviation:  {norms.std():.2f}")
     print(f"Relative error: {100 * norms.std() / norms.mean():.2f}%")
 
-    print("\\n--- DIRECTION COVERAGE ---")
+    print("\n--- DIRECTION COVERAGE ---")
     print("Eigenvalue shares:", np.round(coverage, 4))
     print("Smallest/largest:", round(coverage[0] / coverage[-1], 4))
 
-    print("\\n--- FIRMWARE CONSTANTS ---")
+    print("\n--- FIRMWARE CONSTANTS ---")
     print(f"OFFSET_X = {center[0]:.3f}f;")
     print(f"OFFSET_Y = {center[1]:.3f}f;")
     print(f"OFFSET_Z = {center[2]:.3f}f;")
