@@ -1,8 +1,0 @@
-﻿__pycache__/
-*.pyc
-data/
-records/
-*.backup
-*.backup2
-.venv/
-venv/
