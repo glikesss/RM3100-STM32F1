@@ -17,21 +17,37 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer, QThread, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout,
-    QHBoxLayout, QLabel, QPushButton, QComboBox,
-    QGridLayout, QGroupBox, QSplitter, QSizePolicy,
-    QTabWidget, QTableWidget, QTableWidgetItem,
-    QFileDialog, QMessageBox, QHeaderView, QCheckBox, QSpinBox,
-    QAbstractItemView
+    QApplication,
+    QMainWindow,
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QComboBox,
+    QGridLayout,
+    QGroupBox,
+    QSplitter,
+    QSizePolicy,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QFileDialog,
+    QMessageBox,
+    QHeaderView,
+    QCheckBox,
+    QSpinBox,
+    QAbstractItemView,
 )
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 
 from visualization3d import Vector3DWidget
+from calibration_widget import CalibrationWidget
 
 
-DEVICE_MAX_RATE = 100
+DEVICE_MAX_RATE = 120
 
 
 class SerialReader(QThread):
@@ -47,10 +63,15 @@ class SerialReader(QThread):
         try:
             while not self._stop_requested:
                 raw = self.serial_port.readline()
+
                 if raw:
-                    self.line_received.emit(
-                        raw.decode("ascii", errors="ignore").strip()
-                    )
+                    line = raw.decode(
+                        "ascii",
+                        errors="ignore",
+                    ).strip()
+
+                    self.line_received.emit(line)
+
         except (serial.SerialException, OSError) as error:
             if not self._stop_requested:
                 self.error_occurred.emit(str(error))
@@ -61,6 +82,17 @@ class SerialReader(QThread):
 
 
 class MagnetometerApp(QMainWindow):
+
+    CALIBRATION_ACTIVE_STATES = {
+        "awaiting_raw",
+        "collecting",
+        "fitting",
+        "applying_offset",
+        "applying_matrix",
+        "applying_mode",
+        "reading_back",
+    }
+
     def __init__(self):
         super().__init__()
 
@@ -70,27 +102,35 @@ class MagnetometerApp(QMainWindow):
 
         self.serial = None
         self.reader = None
+
         self.latest_measurement = None
         self.recovery_path = None
         self.recovery_file = None
         self.recovery_writer = None
+
         self.last_recovery_flush = 0.0
         self.start_time = time.monotonic()
+
         self.history_size = 500
         self.requested_rate = 20
         self.applied_rate = None
         self.rate_request_time = None
+
         self.last_visual_update = 0.0
         self.last_plot_update = 0.0
+
         self.pending_table_records = []
         self.max_table_rows = 2000
 
+        self.calibration_lock = False
+
         self.times = deque(maxlen=self.history_size)
+
         self.values = [
-            deque(maxlen=self.history_size) for _ in range(4)
+            deque(maxlen=self.history_size)
+            for _ in range(4)
         ]
 
-        # Recording state
         self.recording = False
         self.recording_start = None
         self.records = []
@@ -99,15 +139,23 @@ class MagnetometerApp(QMainWindow):
         self.timer.timeout.connect(self.update_data)
 
         self.record_timer = QTimer(self)
-        self.record_timer.timeout.connect(self.update_record_status)
+        self.record_timer.timeout.connect(
+            self.update_record_status
+        )
 
         self.table_refresh_timer = QTimer(self)
         self.table_refresh_timer.setInterval(250)
-        self.table_refresh_timer.timeout.connect(self.flush_record_table)
+        self.table_refresh_timer.timeout.connect(
+            self.flush_record_table
+        )
 
         self.init_ui()
         self.refresh_ports()
         self.offer_recovery()
+
+    # ---------------------------------------------------------
+    # Interface
+    # ---------------------------------------------------------
 
     def init_ui(self):
         root = QWidget()
@@ -122,6 +170,7 @@ class MagnetometerApp(QMainWindow):
 
         title = QLabel("RM3100 Magnetometer")
         title.setObjectName("appTitle")
+
         header.addWidget(title)
         header.addStretch()
 
@@ -133,7 +182,9 @@ class MagnetometerApp(QMainWindow):
 
         self.connect_button = QPushButton("Подключить")
         self.connect_button.setObjectName("primaryButton")
-        self.connect_button.clicked.connect(self.toggle_connection)
+        self.connect_button.clicked.connect(
+            self.toggle_connection
+        )
 
         header.addWidget(QLabel("COM-порт:"))
         header.addWidget(self.port_box)
@@ -142,6 +193,7 @@ class MagnetometerApp(QMainWindow):
 
         header.addSpacing(12)
         header.addWidget(QLabel("Частота:"))
+
         self.rate_box = QSpinBox()
         self.rate_box.setRange(1, DEVICE_MAX_RATE)
         self.rate_box.setValue(20)
@@ -153,6 +205,7 @@ class MagnetometerApp(QMainWindow):
         self.rate_box.valueChanged.connect(
             self.apply_measurement_rate
         )
+
         header.addWidget(self.rate_box)
 
         self.rate_status = QLabel("Не подключено")
@@ -165,7 +218,13 @@ class MagnetometerApp(QMainWindow):
         metrics.setSpacing(10)
 
         self.labels = []
-        names = ["Bx", "By", "Bz", "Magnitude"]
+
+        names = [
+            "Bx",
+            "By",
+            "Bz",
+            "Magnitude",
+        ]
 
         for i, name in enumerate(names):
             group = QGroupBox(name)
@@ -194,11 +253,15 @@ class MagnetometerApp(QMainWindow):
         self.record_button = QPushButton("● Начать запись")
         self.record_button.setObjectName("recordButton")
         self.record_button.setEnabled(False)
-        self.record_button.clicked.connect(self.start_recording)
+        self.record_button.clicked.connect(
+            self.start_recording
+        )
 
         self.stop_button = QPushButton("■ Остановить")
         self.stop_button.setEnabled(False)
-        self.stop_button.clicked.connect(self.stop_recording)
+        self.stop_button.clicked.connect(
+            self.stop_recording
+        )
 
         self.csv_button = QPushButton("Экспорт CSV")
         self.csv_button.setEnabled(False)
@@ -209,22 +272,32 @@ class MagnetometerApp(QMainWindow):
         self.excel_button.clicked.connect(self.export_excel)
 
         self.record_count_label = QLabel("Измерений: 0")
-        self.record_time_label = QLabel("Время записи: 00:00:00")
+        self.record_time_label = QLabel(
+            "Время записи: 00:00:00"
+        )
 
-        self.statistics_enabled = QCheckBox("Статистика в экспорте")
+        self.statistics_enabled = QCheckBox(
+            "Статистика в экспорте"
+        )
         self.statistics_enabled.setChecked(True)
 
         self.statistics_interval = QComboBox()
+
         self.statistics_interval.addItem("0,5 с", 0.5)
         self.statistics_interval.addItem("1 с", 1.0)
         self.statistics_interval.addItem("2 с", 2.0)
         self.statistics_interval.addItem("5 с", 5.0)
         self.statistics_interval.addItem("10 с", 10.0)
         self.statistics_interval.addItem("30 с", 30.0)
-        self.statistics_interval.addItem("Только после остановки", 0)
+        self.statistics_interval.addItem(
+            "Только после остановки",
+            0,
+        )
+
         self.statistics_interval.setCurrentIndex(
             self.statistics_interval.findData(0)
         )
+
         self.statistics_interval.currentIndexChanged.connect(
             self.reset_statistics_interval
         )
@@ -258,33 +331,57 @@ class MagnetometerApp(QMainWindow):
 
         self.plot = pg.PlotWidget()
         self.plot.setBackground("#171c26")
-        self.plot.setLabel("left", "Magnetic field", units="µT")
-        self.plot.setLabel("bottom", "Time", units="s")
-        self.plot.showGrid(x=True, y=True, alpha=0.25)
+        self.plot.setLabel(
+            "left",
+            "Magnetic field",
+            units="µT",
+        )
+        self.plot.setLabel(
+            "bottom",
+            "Time",
+            units="s",
+        )
+        self.plot.showGrid(
+            x=True,
+            y=True,
+            alpha=0.25,
+        )
         self.plot.addLegend()
+
         self.plot.setSizePolicy(
             QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Expanding
+            QSizePolicy.Policy.Expanding,
         )
 
-        colors = ["#ff6666", "#62d68b", "#62a6ff", "#eeeeee"]
+        colors = [
+            "#ff6666",
+            "#62d68b",
+            "#62a6ff",
+            "#eeeeee",
+        ]
+
         self.curves = []
 
         for name, color in zip(names, colors):
             curve = self.plot.plot(
                 pen=pg.mkPen(color, width=2),
-                name=name
+                name=name,
             )
+
             self.curves.append(curve)
 
         plot_layout.addWidget(self.plot)
 
         self.vector_widget = Vector3DWidget()
 
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter = QSplitter(
+            Qt.Orientation.Horizontal
+        )
         self.splitter.setChildrenCollapsible(False)
+
         self.splitter.addWidget(self.plot_panel)
         self.splitter.addWidget(self.vector_widget)
+
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setSizes([700, 700])
@@ -293,7 +390,9 @@ class MagnetometerApp(QMainWindow):
 
         controls = QHBoxLayout()
 
-        controls.addWidget(QLabel("Режим отображения:"))
+        controls.addWidget(
+            QLabel("Режим отображения:")
+        )
 
         self.split_button = QPushButton("Рядом")
         self.plot_button = QPushButton("Только графики")
@@ -302,9 +401,11 @@ class MagnetometerApp(QMainWindow):
         self.split_button.clicked.connect(
             lambda: self.set_view_mode("split")
         )
+
         self.plot_button.clicked.connect(
             lambda: self.set_view_mode("plot")
         )
+
         self.view3d_button.clicked.connect(
             lambda: self.set_view_mode("3d")
         )
@@ -316,56 +417,81 @@ class MagnetometerApp(QMainWindow):
 
         self.status = QLabel("Отключено")
         self.status.setObjectName("statusLabel")
-        controls.addWidget(self.status)
 
+        controls.addWidget(self.status)
         monitor_layout.addLayout(controls)
 
-        self.tabs.addTab(monitor_tab, "Мониторинг")
+        self.tabs.addTab(
+            monitor_tab,
+            "Мониторинг",
+        )
 
         # Measurement table tab
         table_tab = QWidget()
         table_layout = QVBoxLayout(table_tab)
 
         table_info = QLabel(
-            "Показаны последние 2000 измерений для плавной работы интерфейса. "
-            "Полная запись без ограничений сохраняется в CSV и Excel."
+            "Показаны последние 2000 измерений для плавной "
+            "работы интерфейса. Полная запись без ограничений "
+            "сохраняется в CSV и Excel."
         )
-        table_info.setStyleSheet("color: #9ba8ba;")
+
+        table_info.setStyleSheet(
+            "color: #9ba8ba;"
+        )
+
         table_layout.addWidget(table_info)
 
         self.table = QTableWidget(0, 6)
+
         self.table.setHorizontalHeaderLabels([
             "Дата и время",
             "Время записи, с",
             "Bx, µT",
             "By, µT",
             "Bz, µT",
-            "Модуль, µT"
+            "Модуль, µT",
         ])
 
         self.table.setAlternatingRowColors(True)
+
         self.table.setEditTriggers(
             QTableWidget.EditTrigger.NoEditTriggers
         )
+
         self.table.setSelectionBehavior(
             QTableWidget.SelectionBehavior.SelectRows
         )
+
         self.table.setSelectionMode(
             QTableWidget.SelectionMode.ExtendedSelection
         )
+
         self.table.verticalHeader().setVisible(False)
-        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+
+        self.table.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+
+        self.table.setHorizontalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+
         self.table.verticalScrollBar().setSingleStep(12)
         self.table.horizontalScrollBar().setSingleStep(12)
+
         self.table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents
         )
+
         self.table.horizontalHeader().setStretchLastSection(True)
 
         table_layout.addWidget(self.table)
 
-        self.tabs.addTab(table_tab, "Таблица измерений")
+        self.tabs.addTab(
+            table_tab,
+            "Таблица измерений",
+        )
 
         # Statistics tab
         stats_tab = QWidget()
@@ -375,28 +501,57 @@ class MagnetometerApp(QMainWindow):
             "Статистика текущей записи. "
             "Используется выборочное стандартное отклонение."
         )
-        stats_description.setStyleSheet("color: #9ba8ba;")
+
+        stats_description.setStyleSheet(
+            "color: #9ba8ba;"
+        )
+
         stats_layout.addWidget(stats_description)
 
         self.statistics_table = QTableWidget(10, 5)
+
         self.statistics_table.setHorizontalHeaderLabels([
-            "Показатель", "Bx (µT)", "By (µT)",
-            "Bz (µT)", "Magnitude (µT)"
+            "Показатель",
+            "Bx (µT)",
+            "By (µT)",
+            "Bz (µT)",
+            "Magnitude (µT)",
         ])
+
         self.statistics_table.verticalHeader().setVisible(False)
+
         self.statistics_table.setEditTriggers(
             QTableWidget.EditTrigger.NoEditTriggers
         )
+
         self.statistics_table.setAlternatingRowColors(True)
+
         self.statistics_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch
         )
+
         self.statistics_table.verticalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents
         )
 
         stats_layout.addWidget(self.statistics_table)
-        self.tabs.addTab(stats_tab, "Статистика")
+
+        self.tabs.addTab(
+            stats_tab,
+            "Статистика",
+        )
+
+        # Calibration tab
+        self.calibration_widget = CalibrationWidget()
+
+        self.calibration_widget.command_requested.connect(
+            self.send_device_command
+        )
+
+        self.tabs.addTab(
+            self.calibration_widget,
+            "Калибровка",
+        )
 
         self.set_view_mode("split")
 
@@ -435,6 +590,7 @@ class MagnetometerApp(QMainWindow):
             self.port_box.addItem(port.device)
 
         index = self.port_box.findText(current)
+
         if index >= 0:
             self.port_box.setCurrentIndex(index)
 
@@ -444,6 +600,9 @@ class MagnetometerApp(QMainWindow):
 
             if self.recording:
                 self.stop_recording()
+
+            self.calibration_widget.on_disconnect()
+            self.calibration_lock = False
 
             if self.reader is not None:
                 self.reader.stop()
@@ -463,6 +622,7 @@ class MagnetometerApp(QMainWindow):
             self.applied_rate = None
             self.rate_request_time = None
             self.status.setText("Отключено")
+
             return
 
         port = self.port_box.currentText()
@@ -475,27 +635,135 @@ class MagnetometerApp(QMainWindow):
             self.serial = serial.Serial(
                 port,
                 115200,
-                timeout=0.01
+                timeout=0.01,
             )
+
             self.serial.reset_input_buffer()
 
             self.start_time = time.monotonic()
             self.timer.start(33)
-            self.reader = SerialReader(self.serial, self)
-            self.reader.line_received.connect(self.handle_serial_line)
-            self.reader.error_occurred.connect(self.handle_serial_error)
+
+            self.reader = SerialReader(
+                self.serial,
+                self,
+            )
+
+            self.reader.line_received.connect(
+                self.handle_serial_line
+            )
+
+            self.reader.error_occurred.connect(
+                self.handle_serial_error
+            )
+
             self.reader.start()
 
             self.connect_button.setText("Отключить")
+
+            self.calibration_widget.on_connect()
+            self.calibration_lock = False
+
             self.record_button.setEnabled(True)
             self.rate_box.setEnabled(True)
-            self.rate_status.setText("Отправка команды...")
-            self.status.setText(f"Подключено: {port}")
-            QTimer.singleShot(500, self.apply_measurement_rate)
+            self.rate_status.setText(
+                "Отправка команды..."
+            )
+
+            self.status.setText(
+                f"Подключено: {port}"
+            )
+
+            QTimer.singleShot(
+                500,
+                self.apply_measurement_rate,
+            )
 
         except (serial.SerialException, OSError) as error:
             self.serial = None
-            self.status.setText(f"Ошибка: {error}")
+
+            self.calibration_widget.on_disconnect()
+            self.calibration_lock = False
+
+            self.status.setText(
+                f"Ошибка: {error}"
+            )
+
+    def send_device_command(self, command):
+        """Отправляет команды через уже открытый COM-порт."""
+
+        if self.serial is None or not self.serial.is_open:
+            self.calibration_lock = False
+
+            self.calibration_widget.handle_device_line(
+                "ERROR,Нет подключения к STM32"
+            )
+
+            self.record_button.setEnabled(False)
+            return
+
+        if command == "MODE=RAW":
+            if self.recording:
+                self.calibration_widget.state = "idle"
+
+                self.calibration_widget.start_button.setEnabled(
+                    True
+                )
+
+                self.calibration_widget.stop_button.setEnabled(
+                    False
+                )
+
+                self.calibration_widget.progress.setFormat(
+                    "Сначала остановите запись измерений"
+                )
+
+                self.calibration_widget.status_label.setText(
+                    "Состояние: запись активна"
+                )
+
+                return
+
+            self.calibration_lock = True
+            self.record_button.setEnabled(False)
+
+        try:
+            self.serial.write(
+                (command + "\n").encode("ascii")
+            )
+
+            self.serial.flush()
+
+            if command == "MODE=RAW":
+                self.status.setText(
+                    "Подготовка калибровки: RAW"
+                )
+
+            elif command == "MODE=CAL":
+                self.status.setText(
+                    "Возврат устройства в режим CAL"
+                )
+
+                if self.calibration_widget.state == "failed":
+                    self.calibration_lock = False
+
+                    self.record_button.setEnabled(
+                        True
+                    )
+
+        except (serial.SerialException, OSError) as error:
+            self.calibration_widget.handle_device_line(
+                f"ERROR,Ошибка отправки команды: {error}"
+            )
+
+            self.calibration_lock = False
+
+            self.record_button.setEnabled(
+                self.serial is not None
+            )
+
+            self.status.setText(
+                f"Ошибка команды калибровки: {error}"
+            )
 
     def apply_measurement_rate(self, *_):
         if self.serial is None:
@@ -504,19 +772,36 @@ class MagnetometerApp(QMainWindow):
         rate = self.rate_box.value()
 
         try:
-            self.serial.write(f"RATE={int(rate)}\n".encode("ascii"))
+            self.serial.write(
+                f"RATE={int(rate)}\n".encode("ascii")
+            )
+
             self.serial.flush()
+
             self.requested_rate = int(rate)
             self.rate_request_time = time.monotonic()
-            self.rate_status.setText(f"Запрошено: {rate} Гц")
+
+            self.rate_status.setText(
+                f"Запрошено: {rate} Гц"
+            )
+
         except (serial.SerialException, OSError) as error:
-            self.rate_status.setText("Ошибка отправки")
-            self.status.setText(f"Ошибка команды частоты: {error}")
+            self.rate_status.setText(
+                "Ошибка отправки"
+            )
+
+            self.status.setText(
+                f"Ошибка команды частоты: {error}"
+            )
 
     def handle_device_message(self, line):
         parts = line.split(",")
 
-        if len(parts) >= 3 and parts[0] == "ACK" and parts[1] == "RATE":
+        if (
+            len(parts) >= 3
+            and parts[0] == "ACK"
+            and parts[1] == "RATE"
+        ):
             try:
                 rate = int(parts[2])
             except ValueError:
@@ -524,22 +809,47 @@ class MagnetometerApp(QMainWindow):
 
             self.applied_rate = rate
             self.rate_request_time = None
-            self.rate_status.setText(f"Установлено: {rate} Гц")
+
+            self.rate_status.setText(
+                f"Установлено: {rate} Гц"
+            )
+
             return
 
         if parts and parts[0] == "ERROR":
             self.rate_request_time = None
-            self.rate_status.setText(f"Ошибка STM32: {','.join(parts[1:])}")
+
+            self.rate_status.setText(
+                f"Ошибка STM32: {','.join(parts[1:])}"
+            )
+
             return
 
-        if len(parts) >= 3 and parts[0] == "INFO" and parts[1] == "MAX_RATE":
+        if (
+            len(parts) >= 3
+            and parts[0] == "INFO"
+            and parts[1] == "MAX_RATE"
+        ):
             try:
-                device_limit = max(1, int(parts[2]))
+                device_limit = max(
+                    1,
+                    int(parts[2]),
+                )
             except ValueError:
                 return
-            self.rate_box.setMaximum(min(DEVICE_MAX_RATE, device_limit))
+
+            self.rate_box.setMaximum(
+                min(
+                    DEVICE_MAX_RATE,
+                    device_limit,
+                )
+            )
+
             if self.rate_box.value() > self.rate_box.maximum():
-                self.rate_box.setValue(self.rate_box.maximum())
+                self.rate_box.setValue(
+                    self.rate_box.maximum()
+                )
+
             self.rate_status.setText(
                 f"Предел платы: {self.rate_box.maximum()} Гц"
             )
@@ -547,22 +857,41 @@ class MagnetometerApp(QMainWindow):
     # ---------------------------------------------------------
     # Recording
     # ---------------------------------------------------------
+#2
+
+## Часть 2/3 — запись, восстановление, статистика и экспорт
+
 
     def open_recovery_backup(self):
         folder = Path("records")
         folder.mkdir(parents=True, exist_ok=True)
+
         filename = datetime.now().strftime(
             "RM3100_%Y%m%d_%H%M%S_%f.partial.csv"
         )
+
         self.recovery_path = folder / filename
         self.recovery_file = open(
-            self.recovery_path, "w", newline="", encoding="utf-8-sig"
+            self.recovery_path,
+            "w",
+            newline="",
+            encoding="utf-8-sig"
         )
-        self.recovery_writer = csv.writer(self.recovery_file, delimiter=";")
+
+        self.recovery_writer = csv.writer(
+            self.recovery_file,
+            delimiter=";"
+        )
+
         self.recovery_writer.writerow([
-            "Timestamp", "Elapsed time (s)",
-            "Bx (uT)", "By (uT)", "Bz (uT)", "Magnitude (uT)"
+            "Timestamp",
+            "Elapsed time (s)",
+            "Bx (uT)",
+            "By (uT)",
+            "Bz (uT)",
+            "Magnitude (uT)"
         ])
+
         self.recovery_file.flush()
         os.fsync(self.recovery_file.fileno())
         self.last_recovery_flush = time.monotonic()
@@ -572,70 +901,129 @@ class MagnetometerApp(QMainWindow):
             self.recovery_file.flush()
             os.fsync(self.recovery_file.fileno())
             self.recovery_file.close()
+
             self.recovery_file = None
             self.recovery_writer = None
+
         if self.recovery_path is not None and self.recovery_path.exists():
             if keep_backup:
                 backup_path = self.recovery_path.with_name(
-                    self.recovery_path.name.replace(".partial.csv", ".backup.csv")
+                    self.recovery_path.name.replace(
+                        ".partial.csv",
+                        ".backup.csv"
+                    )
                 )
                 os.replace(self.recovery_path, backup_path)
+
             elif self.recovery_path.stat().st_size <= 100:
                 self.recovery_path.unlink(missing_ok=True)
+
         self.recovery_path = None
 
     def offer_recovery(self):
         folder = Path("records")
+
         if not folder.exists():
             return
+
         candidates = sorted(
             folder.glob("*.partial.csv"),
             key=lambda path: path.stat().st_mtime,
             reverse=True
         )
+
         if not candidates:
             return
+
         path = candidates[0]
+
         answer = QMessageBox.question(
             self,
             "Найдена незавершённая запись",
-            f"Обнаружен файл после аварийного завершения:\n{path.name}\n"
+            f"Обнаружен файл после аварийного завершения:\n"
+            f"{path.name}\n"
             "Восстановить измерения?"
         )
+
         if answer != QMessageBox.StandardButton.Yes:
             return
+
         recovered = []
-        with open(path, "r", newline="", encoding="utf-8-sig") as file:
+
+        with open(
+            path,
+            "r",
+            newline="",
+            encoding="utf-8-sig"
+        ) as file:
             reader = csv.reader(file, delimiter=";")
             next(reader, None)
+
             for row in reader:
                 if len(row) != 6:
                     continue
+
                 try:
                     recovered.append((
-                        row[0], float(row[1]), float(row[2]),
-                        float(row[3]), float(row[4]), float(row[5])
+                        row[0],
+                        float(row[1]),
+                        float(row[2]),
+                        float(row[3]),
+                        float(row[4]),
+                        float(row[5])
                     ))
                 except ValueError:
                     continue
+
         self.records = recovered
         self.csv_button.setEnabled(bool(recovered))
         self.excel_button.setEnabled(bool(recovered))
-        self.record_count_label.setText(f"Измерений: {len(recovered)}")
+
+        self.record_count_label.setText(
+            f"Измерений: {len(recovered)}"
+        )
+
         if recovered:
-            self.pending_table_records = list(recovered[-self.max_table_rows:])
-            self.flush_record_table()
-            recovered_path = path.with_name(
-                path.name.replace(".partial.csv", ".recovered.csv")
+            self.pending_table_records = list(
+                recovered[-self.max_table_rows:]
             )
+
+            self.flush_record_table()
+
+            recovered_path = path.with_name(
+                path.name.replace(
+                    ".partial.csv",
+                    ".recovered.csv"
+                )
+            )
+
             os.replace(path, recovered_path)
-            self.status.setText(f"Восстановлено {len(recovered)} измерений")
+
+            self.status.setText(
+                f"Восстановлено {len(recovered)} измерений"
+            )
 
     def start_recording(self):
         if self.serial is None:
             return
 
+        if self.calibration_lock:
+            self.status.setText(
+                "Запись недоступна во время калибровки"
+            )
+            return
+
+        if (
+            self.calibration_widget.state
+            in self.CALIBRATION_ACTIVE_STATES
+        ):
+            self.status.setText(
+                "Запись недоступна во время калибровки"
+            )
+            return
+
         self.open_recovery_backup()
+
         self.recording = True
         self.recording_start = time.monotonic()
         self.last_statistics_update = 0
@@ -652,10 +1040,13 @@ class MagnetometerApp(QMainWindow):
         self.excel_button.setEnabled(False)
 
         self.record_count_label.setText("Измерений: 0")
-        self.record_time_label.setText("Время записи: 00:00:00")
+        self.record_time_label.setText(
+            "Время записи: 00:00:00"
+        )
 
         self.record_timer.start(500)
         self.table_refresh_timer.start()
+
         self.status.setText("Идёт запись измерений")
 
     def stop_recording(self, auto_save=True):
@@ -663,11 +1054,16 @@ class MagnetometerApp(QMainWindow):
             return
 
         self.recording = False
+
         self.record_timer.stop()
         self.table_refresh_timer.stop()
         self.flush_record_table()
 
-        self.record_button.setEnabled(self.serial is not None)
+        self.record_button.setEnabled(
+            self.serial is not None
+            and not self.calibration_lock
+        )
+
         self.stop_button.setEnabled(False)
 
         has_records = bool(self.records)
@@ -683,10 +1079,13 @@ class MagnetometerApp(QMainWindow):
         if auto_save and has_records:
             try:
                 path = self.save_csv_automatic()
+
                 self.status.setText(
                     f"Запись сохранена: {path.name}"
                 )
+
                 self.close_recovery_backup(keep_backup=True)
+
             except (OSError, csv.Error) as error:
                 QMessageBox.warning(
                     self,
@@ -694,8 +1093,7 @@ class MagnetometerApp(QMainWindow):
                     str(error)
                 )
 
-        # Close the journal even when autosave fails; keep the partial file
-        # so it can still be recovered on the next launch.
+        # Keep the partial file if autosave failed.
         if self.recovery_file is not None:
             self.close_recovery_backup(keep_backup=False)
 
@@ -709,7 +1107,9 @@ class MagnetometerApp(QMainWindow):
         if not self.recording or self.recording_start is None:
             return
 
-        elapsed = int(time.monotonic() - self.recording_start)
+        elapsed = int(
+            time.monotonic() - self.recording_start
+        )
 
         hours = elapsed // 3600
         minutes = (elapsed % 3600) // 60
@@ -718,6 +1118,7 @@ class MagnetometerApp(QMainWindow):
         self.record_time_label.setText(
             f"Время записи: {hours:02}:{minutes:02}:{seconds:02}"
         )
+
         self.record_count_label.setText(
             f"Измерений: {len(self.records)}"
         )
@@ -738,6 +1139,7 @@ class MagnetometerApp(QMainWindow):
             return
 
         elapsed = time.monotonic() - self.recording_start
+
         timestamp = datetime.now().astimezone().isoformat(
             timespec="milliseconds"
         )
@@ -753,7 +1155,9 @@ class MagnetometerApp(QMainWindow):
 
         if self.recovery_writer is not None:
             self.recovery_writer.writerow(record)
+
             now = time.monotonic()
+
             if now - self.last_recovery_flush >= 1.0:
                 self.recovery_file.flush()
                 os.fsync(self.recovery_file.fileno())
@@ -767,6 +1171,7 @@ class MagnetometerApp(QMainWindow):
             return
 
         self.table.setUpdatesEnabled(False)
+
         try:
             for record in self.pending_table_records:
                 row = self.table.rowCount()
@@ -780,18 +1185,26 @@ class MagnetometerApp(QMainWindow):
 
                 for column, value in enumerate(display_values):
                     item = QTableWidgetItem(value)
+
                     if column > 0:
                         item.setTextAlignment(
-                            Qt.AlignmentFlag.AlignRight |
-                            Qt.AlignmentFlag.AlignVCenter
+                            Qt.AlignmentFlag.AlignRight
+                            | Qt.AlignmentFlag.AlignVCenter
                         )
+
                     self.table.setItem(row, column, item)
 
             self.pending_table_records.clear()
-            excess = self.table.rowCount() - self.max_table_rows
+
+            excess = (
+                self.table.rowCount() - self.max_table_rows
+            )
+
             if excess > 0:
                 self.table.removeRows(0, excess)
+
             self.table.scrollToBottom()
+
         finally:
             self.table.setUpdatesEnabled(True)
 
@@ -814,10 +1227,21 @@ class MagnetometerApp(QMainWindow):
 
             count = len(data)
             mean = statistics.mean(data)
-            std = statistics.stdev(data) if count > 1 else None
-            variance = statistics.variance(data) if count > 1 else None
+
+            std = (
+                statistics.stdev(data)
+                if count > 1
+                else None
+            )
+
+            variance = (
+                statistics.variance(data)
+                if count > 1
+                else None
+            )
 
             relative = None
+
             if std is not None and abs(mean) > 1e-12:
                 relative = std / abs(mean) * 100.0
 
@@ -832,7 +1256,9 @@ class MagnetometerApp(QMainWindow):
                 "range": max(data) - min(data),
                 "median": statistics.median(data),
                 "standard_error": (
-                    std / (count ** 0.5) if std is not None else None
+                    std / (count ** 0.5)
+                    if std is not None
+                    else None
                 ),
                 "relative": relative
             })
@@ -860,7 +1286,9 @@ class MagnetometerApp(QMainWindow):
 
         for row, (label, key) in enumerate(rows):
             self.statistics_table.setItem(
-                row, 0, QTableWidgetItem(label)
+                row,
+                0,
+                QTableWidgetItem(label)
             )
 
             for column, result in enumerate(results, start=1):
@@ -874,20 +1302,36 @@ class MagnetometerApp(QMainWindow):
                     text = f"{value:.6f}"
 
                 item = QTableWidgetItem(text)
+
                 item.setTextAlignment(
-                    Qt.AlignmentFlag.AlignRight |
-                    Qt.AlignmentFlag.AlignVCenter
+                    Qt.AlignmentFlag.AlignRight
+                    | Qt.AlignmentFlag.AlignVCenter
                 )
 
-                self.statistics_table.setItem(row, column, item)
+                self.statistics_table.setItem(
+                    row,
+                    column,
+                    item
+                )
 
     def write_statistics_csv(self, path):
         results = self.calculate_statistics()
 
-        with open(path, "w", newline="", encoding="utf-8-sig") as file:
+        with open(
+            path,
+            "w",
+            newline="",
+            encoding="utf-8-sig"
+        ) as file:
             writer = csv.writer(file, delimiter=";")
 
-            writer.writerow(["Parameter", "Bx", "By", "Bz", "Magnitude"])
+            writer.writerow([
+                "Parameter",
+                "Bx",
+                "By",
+                "Bz",
+                "Magnitude"
+            ])
 
             rows = [
                 ("Count", "count"),
@@ -907,17 +1351,24 @@ class MagnetometerApp(QMainWindow):
 
                 for result in results:
                     value = result[key]
+
                     values.append(
                         "" if value is None else f"{value:.6f}"
                     )
 
                 writer.writerow([label, *values])
+
     # ---------------------------------------------------------
     # CSV export
     # ---------------------------------------------------------
 
     def write_csv(self, path):
-        with open(path, "w", newline="", encoding="utf-8-sig") as file:
+        with open(
+            path,
+            "w",
+            newline="",
+            encoding="utf-8-sig"
+        ) as file:
             writer = csv.writer(file, delimiter=";")
 
             writer.writerow([
@@ -940,6 +1391,7 @@ class MagnetometerApp(QMainWindow):
             stats_path = Path(path).with_name(
                 Path(path).stem + "_statistics.csv"
             )
+
             self.write_statistics_csv(stats_path)
 
     def save_csv_automatic(self):
@@ -978,11 +1430,13 @@ class MagnetometerApp(QMainWindow):
 
         try:
             self.write_csv(path)
+
             QMessageBox.information(
                 self,
                 "Экспорт завершён",
                 f"Файл сохранён:\n{path}"
             )
+
         except (OSError, csv.Error) as error:
             QMessageBox.critical(
                 self,
@@ -1065,7 +1519,9 @@ class MagnetometerApp(QMainWindow):
                 bold=True,
                 color="FFFFFF"
             )
+
             cell.fill = header_fill
+
             cell.alignment = Alignment(
                 horizontal="center"
             )
@@ -1082,21 +1538,26 @@ class MagnetometerApp(QMainWindow):
 
         # Summary sheet
         summary = workbook.create_sheet("Summary")
-
         summary.append(["Parameter", "Value"])
 
         summary_data = [
             ("Number of measurements", len(self.records)),
             (
                 "Recording duration (s)",
-                round(self.records[-1][1] - self.records[0][1], 3)
+                round(
+                    self.records[-1][1] - self.records[0][1],
+                    3
+                )
             )
         ]
 
         names = ["Bx", "By", "Bz", "Magnitude"]
 
         for index, name in enumerate(names):
-            values = [record[index + 2] for record in self.records]
+            values = [
+                record[index + 2]
+                for record in self.records
+            ]
 
             summary_data.extend([
                 (f"{name} mean (µT)", statistics.mean(values)),
@@ -1104,7 +1565,9 @@ class MagnetometerApp(QMainWindow):
                 (f"{name} maximum (µT)", max(values)),
                 (
                     f"{name} standard deviation (µT)",
-                    statistics.stdev(values) if len(values) > 1 else 0
+                    statistics.stdev(values)
+                    if len(values) > 1
+                    else 0
                 )
             ])
 
@@ -1112,7 +1575,10 @@ class MagnetometerApp(QMainWindow):
             summary.append(list(item))
 
         for cell in summary[1]:
-            cell.font = Font(bold=True, color="FFFFFF")
+            cell.font = Font(
+                bold=True,
+                color="FFFFFF"
+            )
             cell.fill = header_fill
 
         summary.column_dimensions["A"].width = 34
@@ -1122,8 +1588,11 @@ class MagnetometerApp(QMainWindow):
             stats_sheet = workbook.create_sheet("Statistics")
 
             stats_sheet.append([
-                "Parameter", "Bx (µT)", "By (µT)",
-                "Bz (µT)", "Magnitude (µT)"
+                "Parameter",
+                "Bx (µT)",
+                "By (µT)",
+                "Bz (µT)",
+                "Magnitude (µT)"
             ])
 
             results = self.calculate_statistics()
@@ -1146,6 +1615,7 @@ class MagnetometerApp(QMainWindow):
 
                 for result in results:
                     value = result[key]
+
                     row.append(
                         None if value is None else round(value, 6)
                     )
@@ -1153,7 +1623,10 @@ class MagnetometerApp(QMainWindow):
                 stats_sheet.append(row)
 
             for cell in stats_sheet[1]:
-                cell.font = Font(bold=True, color="FFFFFF")
+                cell.font = Font(
+                    bold=True,
+                    color="FFFFFF"
+                )
                 cell.fill = header_fill
 
             stats_sheet.column_dimensions["A"].width = 32
@@ -1168,64 +1641,156 @@ class MagnetometerApp(QMainWindow):
     # ---------------------------------------------------------
     # Data acquisition
     # ---------------------------------------------------------
-
+    
+ #3
     def handle_serial_line(self, line):
         if not line:
             return
+
+        # First, pass protocol messages to the calibration state machine.
+        calibration_handled = (
+            self.calibration_widget.handle_device_line(line)
+        )
+
+        # Device errors must also be displayed in the main window.
+        if line.startswith("ERROR,"):
+            self.handle_device_message(line)
+
+            self.calibration_lock = False
+            self.record_button.setEnabled(
+                self.serial is not None
+            )
+            return
+
+        # Successful readback ends the calibration transaction.
+        if line == "ACK,GET_CAL":
+            self.calibration_lock = False
+            self.record_button.setEnabled(
+                self.serial is not None
+            )
+
+        # Do not unlock on ACK,MODE,CAL after fitting.
+        # At this stage the user may still need to apply the coefficients.
+        if calibration_handled:
+            return
+
         parts = line.split(",")
+
+        # RAW telemetry: three integer values.
+        if len(parts) == 3:
+            try:
+                raw_sample = tuple(
+                    int(value) for value in parts
+                )
+            except ValueError:
+                self.handle_device_message(line)
+                return
+
+            if self.calibration_widget.is_collecting:
+                self.calibration_widget.add_raw_sample(
+                    *raw_sample
+                )
+
+            return
+
+        # CAL telemetry: four floating-point values.
         if len(parts) != 4:
             self.handle_device_message(line)
             return
+
         try:
-            measurements = tuple(map(float, parts))
+            measurements = tuple(
+                map(float, parts)
+            )
         except ValueError:
             return
-        if not all(abs(value) < 1e6 and value == value for value in measurements):
+
+        if not all(
+            abs(value) < 1e6 and value == value
+            for value in measurements
+        ):
             return
-        self.times.append(time.monotonic() - self.start_time)
-        for buffer, value in zip(self.values, measurements):
+
+        self.times.append(
+            time.monotonic() - self.start_time
+        )
+
+        for buffer, value in zip(
+            self.values,
+            measurements
+        ):
             buffer.append(value)
+
         self.latest_measurement = measurements
         self.add_measurement_to_record(measurements)
 
     def handle_serial_error(self, message):
         self.timer.stop()
+
         if self.recording:
             self.stop_recording()
+
+        self.calibration_widget.on_disconnect()
+        self.calibration_lock = False
+
         self.reader = None
+
         if self.serial is not None:
             try:
                 self.serial.close()
             except (serial.SerialException, OSError):
                 pass
+
         self.serial = None
+
         self.connect_button.setText("Подключить")
         self.record_button.setEnabled(False)
         self.rate_box.setEnabled(False)
         self.table_refresh_timer.stop()
+
         self.rate_status.setText("Нет соединения")
         self.applied_rate = None
         self.rate_request_time = None
-        self.status.setText(f"Ошибка соединения: {message}")
+
+        self.status.setText(
+            f"Ошибка соединения: {message}"
+        )
 
     def update_data(self):
         now = time.monotonic()
+
         if (
             self.rate_request_time is not None
             and now - self.rate_request_time > 2.0
         ):
             self.rate_request_time = None
+
             self.rate_status.setText(
                 f"Нет ответа на запрос {self.requested_rate} Гц"
             )
+
         if self.latest_measurement is not None:
-            for label, value in zip(self.labels, self.latest_measurement):
+            for label, value in zip(
+                self.labels,
+                self.latest_measurement
+            ):
                 label.setText(f"{value:.3f}")
-            self.vector_widget.update_vector(*self.latest_measurement[:3])
+
+            self.vector_widget.update_vector(
+                *self.latest_measurement[:3]
+            )
+
         if self.times:
             x = list(self.times)
-            for curve, values in zip(self.curves, self.values):
-                curve.setData(x, list(values))
+
+            for curve, values in zip(
+                self.curves,
+                self.values
+            ):
+                curve.setData(
+                    x,
+                    list(values)
+                )
 
     # ---------------------------------------------------------
     # Shutdown
@@ -1238,9 +1803,13 @@ class MagnetometerApp(QMainWindow):
         if self.recording:
             self.stop_recording()
 
+        self.calibration_widget.on_disconnect()
+        self.calibration_lock = False
+
         if self.reader is not None:
             self.reader.stop()
             self.reader = None
+
         if self.serial is not None:
             try:
                 self.serial.close()

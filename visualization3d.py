@@ -5,199 +5,45 @@ import time
 import numpy as np
 import pyqtgraph.opengl as gl
 
+from pyqtgraph.opengl import GLTextItem
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton
 )
 
+from collections import deque
 
 class Vector3DWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
 
-        self.history = []
-        self.max_history = 300
-        self.vector_length = 42.0
-        self.current_direction = np.array([0.0, 0.0, 1.0])
-        self.target_direction = self.current_direction.copy()
-        self.last_animation_time = time.monotonic()
-        self.last_trace_update = 0.0
-
-        self.setMinimumSize(400, 400)
+        self.view = gl.GLViewWidget()
+        self.view.setCameraPosition(
+            distance=150,
+            elevation=25,
+            azimuth=45
+        )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(8)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.view)
 
-        header = QHBoxLayout()
-
-        title = QLabel("Ориентация магнитного поля")
-        title.setStyleSheet(
-            "color: #f0f3f8; font-size: 17px; font-weight: 600;"
-        )
-
-        self.compass_button = QPushButton("Компас: выкл.")
-        self.compass_button.setCheckable(True)
-        self.compass_button.setCursor(Qt.PointingHandCursor)
-        self.compass_button.toggled.connect(self.set_compass_mode)
-        self.compass_button.setStyleSheet("""
-            QPushButton {
-                color: #dce4ef;
-                background: #303846;
-                border: 1px solid #465267;
-                border-radius: 6px;
-                padding: 6px 12px;
-            }
-            QPushButton:checked {
-                color: #ffffff;
-                background: #245c72;
-                border-color: #36b9df;
-            }
-        """)
-
-        self.reset_button = QPushButton("Сбросить вид")
-        self.reset_button.setCursor(Qt.PointingHandCursor)
-        self.reset_button.clicked.connect(self.reset_camera)
-        self.reset_button.setStyleSheet("""
-            QPushButton {
-                color: #dce4ef;
-                background: #303846;
-                border: 1px solid #465267;
-                border-radius: 6px;
-                padding: 6px 12px;
-            }
-            QPushButton:hover {
-                background: #3d495b;
-            }
-        """)
-
-        header.addWidget(title)
-        header.addStretch()
-        header.addWidget(self.compass_button)
-        header.addWidget(self.reset_button)
-        root.addLayout(header)
-
-        subtitle = QLabel(
-            "Стрелка показывает направление поля. "
-            "Поверните сцену мышью для обзора."
-        )
-        subtitle.setStyleSheet("color: #9ba8ba; font-size: 11px;")
-        root.addWidget(subtitle)
-
-        self.angle_label = QLabel("Азимут: —    Угол места: —")
-        self.angle_label.setStyleSheet(
-            "color: #dce4ef; font-size: 12px; font-weight: 600; "
-            "padding: 3px 0;"
-        )
-        root.addWidget(self.angle_label)
-
-        self.view = gl.GLViewWidget()
-        self.view.setBackgroundColor("#151b26")
-        self.view.setCameraPosition(
-            distance=125,
-            elevation=25,
-            azimuth=42
-        )
-        root.addWidget(self.view, 1)
+        self.vector_item = None
+        self.trail_item = None
+        self.vector_history = deque(maxlen=150)
+        self.compass_items = []
 
         self._add_grid()
         self._add_axes()
-
-        self.vector_item = gl.GLLinePlotItem(
-            pos=np.zeros((2, 3)),
-            color=(1.0, 0.72, 0.20, 1.0),
-            width=4,
-            antialias=True,
-            mode="line_strip"
-        )
-        self.view.addItem(self.vector_item)
-
-        self.arrow_head = gl.GLLinePlotItem(
-            pos=np.zeros((4, 3)),
-            color=(1.0, 0.72, 0.20, 1.0),
-            width=3,
-            antialias=True,
-            mode="lines"
-        )
-        self.view.addItem(self.arrow_head)
-
-        self.trace_item = gl.GLLinePlotItem(
-            pos=np.zeros((1, 3)),
-            color=(0.15, 0.82, 0.95, 0.75),
-            width=2,
-            antialias=True,
-            mode="line_strip"
-        )
-        self.view.addItem(self.trace_item)
-
-        # Compass convention in the sensor coordinate frame:
-        # +Y = North, +X = East. This is not geographic alignment
-        # until the sensor is physically aligned/calibrated.
-        self.compass_items = []
-        compass_ring = np.array([
-            [18.0 * np.cos(a), 18.0 * np.sin(a), 0.0]
-            for a in np.linspace(0.0, 2.0 * np.pi, 97)
-        ])
-        ring_item = gl.GLLinePlotItem(
-            pos=compass_ring, color=(0.45, 0.78, 0.90, 0.8),
-            width=2, antialias=True, mode="line_strip"
-        )
-        self.view.addItem(ring_item)
-        self.compass_items.append(ring_item)
-
-        for label, position, color in [
-            ("С", (0, 24, 0), (1.0, 0.35, 0.30, 1.0)),
-            ("СВ", (17, 17, 0), (0.75, 0.84, 0.94, 1.0)),
-            ("В", (24, 0, 0), (0.35, 0.90, 0.55, 1.0)),
-            ("ЮВ", (17, -17, 0), (0.75, 0.84, 0.94, 1.0)),
-            ("Ю", (0, -24, 0), (0.85, 0.90, 0.98, 1.0)),
-            ("ЮЗ", (-17, -17, 0), (0.75, 0.84, 0.94, 1.0)),
-            ("З", (-24, 0, 0), (0.85, 0.90, 0.98, 1.0)),
-            ("СЗ", (-17, 17, 0), (0.75, 0.84, 0.94, 1.0)),
-        ]:
-            item = gl.GLTextItem(
-                pos=position, text=label, color=color,
-                font=QFont("Segoe UI", 16, QFont.Bold)
-            )
-            self.view.addItem(item)
-            self.compass_items.append(item)
-
-        self.compass_pointer = gl.GLLinePlotItem(
-            pos=np.zeros((2, 3)), color=(1.0, 0.35, 0.25, 1.0),
-            width=3, antialias=True, mode="line_strip"
-        )
-        self.view.addItem(self.compass_pointer)
-        self.compass_items.append(self.compass_pointer)
-        self.set_compass_mode(False)
-
-        self.animation_timer = QTimer(self)
-        self.animation_timer.setInterval(16)
-        self.animation_timer.timeout.connect(self._animate_vector)
-        self.animation_timer.start()
-
-        legend = QHBoxLayout()
-        legend.setSpacing(16)
-
-        legend.addWidget(self._legend_item("#ffb838", "Вектор поля"))
-        legend.addWidget(self._legend_item("#26d1f2", "История направления"))
-        legend.addStretch()
-
-        root.addLayout(legend)
-
-    def _legend_item(self, color, text):
-        label = QLabel(f"●  {text}")
-        label.setStyleSheet(
-            f"color: {color}; font-size: 11px;"
-        )
-        return label
+        self._add_origin()
 
     def _add_grid(self):
         grid = gl.GLGridItem()
         grid.setSize(100, 100)
         grid.setSpacing(10, 10)
-        grid.setColor((0.35, 0.42, 0.53, 0.30))
-        grid.setDepthValue(10)
+        grid.setColor((0.45, 0.45, 0.45, 0.35))
         self.view.addItem(grid)
 
     def _add_axes(self):
@@ -205,166 +51,271 @@ class Vector3DWidget(QWidget):
         arrow_size = 4.0
 
         axes = [
-            ("X", (1.0, 0.30, 0.30, 1.0), [1, 0, 0]),
-            ("Y", (0.30, 0.90, 0.48, 1.0), [0, 1, 0]),
-            ("Z", (0.35, 0.62, 1.0, 1.0), [0, 0, 1]),
+            ("X", np.array([1.0, 0.0, 0.0]), (1.0, 0.30, 0.30, 1.0)),
+            ("Y", np.array([0.0, 1.0, 0.0]), (0.30, 0.90, 0.48, 1.0)),
+            ("Z", np.array([0.0, 0.0, 1.0]), (0.35, 0.62, 1.0, 1.0)),
         ]
 
-        for name, color, direction in axes:
-            direction = np.array(direction, dtype=float)
+        for name, direction, color in axes:
             end = direction * axis_length
 
+            # Основная линия оси
             axis = gl.GLLinePlotItem(
-                pos=np.array([
-                    -end,
-                    end
-                ]),
+                pos=np.array([-end, end]),
                 color=color,
-                width=2.5,
+                width=2,
                 antialias=True,
-                mode="line_strip"
+                mode="lines"
             )
             self.view.addItem(axis)
 
-            # Две линии наконечника положительного направления оси.
+            # Наконечник стрелки
             if name == "X":
-                wings = [
-                    end + [-arrow_size, arrow_size, 0],
-                    end,
-                    end + [-arrow_size, -arrow_size, 0],
-                ]
+                wing1 = np.array([0, arrow_size, 0])
+                wing2 = np.array([0, -arrow_size, 0])
             elif name == "Y":
-                wings = [
-                    end + [arrow_size, -arrow_size, 0],
-                    end,
-                    end + [-arrow_size, -arrow_size, 0],
-                ]
+                wing1 = np.array([arrow_size, 0, 0])
+                wing2 = np.array([-arrow_size, 0, 0])
             else:
-                wings = [
-                    end + [arrow_size, 0, -arrow_size],
-                    end,
-                    end + [-arrow_size, 0, -arrow_size],
-                ]
+                wing1 = np.array([arrow_size, 0, 0])
+                wing2 = np.array([-arrow_size, 0, 0])
 
             head = gl.GLLinePlotItem(
-                pos=np.array(wings),
+                pos=np.array([
+                    end,
+                    end - direction * arrow_size + wing1,
+                    end,
+                    end - direction * arrow_size + wing2
+                ]),
                 color=color,
-                width=2.5,
+                width=2,
                 antialias=True,
                 mode="lines"
             )
             self.view.addItem(head)
 
-            text = gl.GLTextItem(
-                pos=end * 1.12,
-                text=name,
-                color=color,
-                font=QFont("Segoe UI", 13, QFont.Bold)
-            )
-            self.view.addItem(text)
+            # Подпись непосредственно на оси
+            # Буквы в локальных плоскостях 3D-сцены
+            # Положение и ориентация подписей
+            if name == "X":
+                center = end * 0.90 + np.array([0, 4, 0])
+                u = (0, 1, 0)
+                v = (0, 0, 1)
 
-        # Cardinal directions are attached directly to the positive and
-        # negative ends of the sensor X/Y axes in the 3D scene.
-        direction_labels = [
-            ("Восток", (59, 0, 0), (1.0, 0.48, 0.40, 1.0)),
-            ("Запад", (-59, 0, 0), (1.0, 0.48, 0.40, 1.0)),
-            ("Север", (0, 59, 0), (0.40, 0.95, 0.58, 1.0)),
-            ("Юг", (0, -59, 0), (0.40, 0.95, 0.58, 1.0)),
-            ("Вверх", (0, 0, 59), (0.48, 0.70, 1.0, 1.0)),
-            ("Вниз", (0, 0, -59), (0.48, 0.70, 1.0, 1.0)),
-        ]
-        for label, position, color in direction_labels:
-            direction_text = gl.GLTextItem(
-                pos=position,
-                text=label,
-                color=color,
-                font=QFont("Segoe UI", 11, QFont.Bold)
-            )
-            self.view.addItem(direction_text)
+            elif name == "Y":
+                center = end * 0.90 + np.array([4, 0, 0])
+                u = (1, 0, 0)
+                v = (0, 0, 1)
 
-        origin = gl.GLTextItem(
-            pos=(0, 0, 0),
-            text="0",
-            color=(0.85, 0.89, 0.96, 1.0),
-            font=QFont("Segoe UI", 9)
+            else:  # Z
+                center = end * 0.90 + np.array([0, 4, 0])
+                u = (0, 1, 0)
+                v = (0, 0, 1)
+
+            self._add_axis_letter(
+                name,
+                center,
+                u,
+                v,
+                color
+            )
+
+    def _add_origin(self):
+        origin = gl.GLScatterPlotItem(
+            pos=np.array([[0.0, 0.0, 0.0]]),
+            color=(1.0, 1.0, 1.0, 1.0),
+            size=8,
+            pxMode=True
         )
         self.view.addItem(origin)
 
+
+
+    def _build_smooth_spherical_trail(self, points, subdivisions=10):
+        points = np.asarray(points, dtype=float)
+
+        if len(points) < 3:
+            return points
+
+        # Радиус сферы — медиана модулей измерений.
+        radii = np.linalg.norm(points, axis=1)
+        radius = float(np.median(radii))
+
+        if not np.isfinite(radius) or radius < 1e-9:
+            return points
+
+        # Проекция исходных измерений на сферу.
+        directions = points / np.maximum(
+            radii[:, np.newaxis],
+            1e-12
+        )
+
+        directions *= radius
+
+        # Дублируем крайние точки для интерполяции концов.
+        padded = np.vstack([
+            directions[0],
+            directions,
+            directions[-1]
+        ])
+
+        smooth_points = []
+
+        # Кубическая интерполяция Catmull–Rom.
+        for i in range(1, len(padded) - 2):
+            p0 = padded[i - 1]
+            p1 = padded[i]
+            p2 = padded[i + 1]
+            p3 = padded[i + 2]
+
+            for j in range(subdivisions):
+                t = j / subdivisions
+                t2 = t * t
+                t3 = t2 * t
+
+                point = 0.5 * (
+                    2.0 * p1
+                    + (-p0 + p2) * t
+                    + (2*p0 - 5*p1 + 4*p2 - p3) * t2
+                    + (-p0 + 3*p1 - 3*p2 + p3) * t3
+                )
+
+                # Повторная проекция на поверхность сферы.
+                norm = np.linalg.norm(point)
+
+                if norm > 1e-9:
+                    point = point * (radius / norm)
+                else:
+                    point = p1.copy()
+
+                smooth_points.append(point)
+
+        smooth_points.append(directions[-1])
+
+        return np.asarray(smooth_points, dtype=float)
+
+    def update_vector(self, x, y=None, z=None):
+        if y is None and z is None:
+            vector = np.asarray(x, dtype=float)
+        else:
+            vector = np.asarray([x, y, z], dtype=float)
+
+        if vector.shape != (3,) or not np.all(np.isfinite(vector)):
+            return
+
+        vector = vector.copy()
+        vector = np.divide(vector, np.sqrt(vector[0]**2 + vector[1]**2 + vector[2]**2) / 60)
+
+        self.vector_history.append(vector)
+
+        # Удаляем предыдущий след.
+        if self.trail_item is not None:
+            self.view.removeItem(self.trail_item)
+            self.trail_item = None
+
+        # Строим сглаженный след на сфере.
+        if len(self.vector_history) >= 3:
+            smooth_trail = self._build_smooth_spherical_trail(
+                list(self.vector_history),
+                subdivisions=10
+            )
+
+            self.trail_item = gl.GLLinePlotItem(
+                pos=smooth_trail,
+                color=(0.35, 0.75, 1.0, 0.65),
+                width=2,
+                antialias=True,
+                mode="line_strip"
+            )
+
+            self.view.addItem(self.trail_item)
+
+        # Обновляем текущий вектор.
+        if self.vector_item is not None:
+            self.view.removeItem(self.vector_item)
+
+        self.vector_item = gl.GLLinePlotItem(
+            pos=np.array([
+                [0.0, 0.0, 0.0],
+                vector
+            ]),
+            color=(1.0, 0.85, 0.15, 1.0),
+            width=4,
+            antialias=True,
+            mode="lines"
+        )
+
+        self.view.addItem(self.vector_item)
+
+
     def set_compass_mode(self, enabled):
         for item in self.compass_items:
-            item.setVisible(enabled)
-        self.compass_button.setText(
-            "Компас: вкл." if enabled else "Компас: выкл."
-        )
+            self.view.removeItem(item)
 
-    def update_vector(self, bx, by, bz):
-        vector = np.array([bx, by, bz], dtype=float)
-        magnitude = np.linalg.norm(vector)
-        if not np.isfinite(magnitude) or magnitude < 1e-9:
+        self.compass_items.clear()
+
+        if not enabled:
             return
-        self.target_direction = vector / magnitude
-        now = time.monotonic()
-        if now - self.last_trace_update >= 0.08:
-            self.history.append(self.target_direction * self.vector_length)
-            if len(self.history) > self.max_history:
-                self.history.pop(0)
-            self.last_trace_update = now
 
-    def _animate_vector(self):
-        now = time.monotonic()
-        dt = min(now - self.last_animation_time, 0.1)
-        self.last_animation_time = now
-        alpha = 1.0 - np.exp(-dt / 0.12)
-        blended = (
-            self.current_direction * (1.0 - alpha)
-            + self.target_direction * alpha
-        )
-        norm = np.linalg.norm(blended)
-        if norm > 1e-9:
-            self.current_direction = blended / norm
-        direction = self.current_direction
-        endpoint = direction * self.vector_length
-        horizontal = np.array([direction[0], direction[1], 0.0])
-        horizontal_norm = np.linalg.norm(horizontal)
-        if horizontal_norm > 1e-8:
-            compass_end = horizontal / horizontal_norm * 25.0
-            self.compass_pointer.setData(
-                pos=np.array([[0.0, 0.0, 0.0], compass_end])
+        directions = [
+            ("С", (0, 55, 0)),
+            ("Ю", (0, -55, 0)),
+            ("В", (55, 0, 0)),
+            ("З", (-55, 0, 0)),
+            ("СВ", (39, 39, 0)),
+            ("СЗ", (-39, 39, 0)),
+            ("ЮВ", (39, -39, 0)),
+            ("ЮЗ", (-39, -39, 0)),
+        ]
+
+        for name, position in directions:
+            item = gl.GLTextItem(
+                pos=position,
+                text=name,
+                color=(1.0, 1.0, 1.0, 1.0),
+                font=QFont("Segoe UI", 11, QFont.Weight.Bold)
             )
-            azimuth = (np.degrees(np.arctan2(direction[0], direction[1])) + 360.0) % 360.0
-            azimuth_text = f"{azimuth:06.2f}°"
-        else:
-            self.compass_pointer.setData(pos=np.zeros((2, 3)))
-            azimuth_text = "не определён"
+            item.setDepthValue(100)
+            self.view.addItem(item)
+            self.compass_items.append(item)
+            
+    def _add_axis_letter(self, name, center, u, v, color):
+        # Буквы построены из отрезков в локальной плоскости.
+        glyphs = {
+            "X": [
+                ((0, 0), (4, 6)),
+                ((0, 6), (4, 0)),
+            ],
+            "Y": [
+                ((0, 6), (2, 3)),
+                ((4, 6), (2, 3)),
+                ((2, 3), (2, 0)),
+            ],
+            "Z": [
+                ((0, 6), (4, 6)),
+                ((4, 6), (0, 0)),
+                ((0, 0), (4, 0)),
+            ],
+        }
 
-        elevation = np.degrees(np.arctan2(direction[2], horizontal_norm))
-        self.angle_label.setText(
-            f"Азимут A: {azimuth_text}    "
-            f"Угол места ε: {elevation:+.2f}°"
-        )
-        self.vector_item.setData(
-            pos=np.array([[0.0, 0.0, 0.0], endpoint])
-        )
-        helper = np.array([0.0, 0.0, 1.0])
-        if abs(np.dot(direction, helper)) > 0.9:
-            helper = np.array([0.0, 1.0, 0.0])
-        side = np.cross(direction, helper)
-        side_norm = np.linalg.norm(side)
-        if side_norm < 1e-9:
-            return
-        side /= side_norm
-        back = endpoint - direction * 6.0
-        wing1 = back + side * 2.8
-        wing2 = back - side * 2.8
-        self.arrow_head.setData(
-            pos=np.array([endpoint, wing1, endpoint, wing2])
-        )
-        if self.history:
-            self.trace_item.setData(pos=np.array(self.history))
+        scale = 1.2
+        points = []
 
-    def reset_camera(self):
-        self.view.setCameraPosition(
-            distance=125,
-            elevation=25,
-            azimuth=42
+        for start, end in glyphs[name]:
+            for x, y in (start, end):
+                point = (
+                    np.asarray(center, dtype=float)
+                    + np.asarray(u, dtype=float) * (x - 2) * scale
+                    + np.asarray(v, dtype=float) * (y - 3) * scale
+                )
+                points.append(point)
+
+        item = gl.GLLinePlotItem(
+            pos=np.asarray(points),
+            color=color,
+            width=4,
+            antialias=True,
+            mode="lines"
         )
+
+        self.view.addItem(item)
